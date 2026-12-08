@@ -274,6 +274,7 @@ struct ncclProxyProgressState {
   struct ncclProxyOpsPool* opsPool;
   ncclShmHandle_t handle;
   char opsPoolShmSuffix[16];
+  int opsPoolFd;  // the pool's descriptor once its name is deleted (every local rank in this process), else -1
 
   std::thread thread;
   std::atomic<int> stop{0};
@@ -337,6 +338,7 @@ struct ncclProxyState {
   int tpRank;
   int tpnRanks;
   int tpLocalnRanks;
+  int allLocalInProcess;  // every local rank of the communicator lives in this process (its ops pool needs no name)
   int cudaDev;
   int p2pnChannels;
   int p2pChunkSize;

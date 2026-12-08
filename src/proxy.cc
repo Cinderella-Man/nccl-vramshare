@@ -23,6 +23,10 @@
 #include <chrono>
 #include <cinttypes>
 #include <thread>
+#include <vector>
+#if defined(NCCL_OS_LINUX)
+#include <unistd.h>
+#endif
 
 #define NCCL_MAX_PROXY_CONNECTIONS (NCCL_MAX_LOCAL_RANKS + 1)
 
@@ -1166,6 +1170,7 @@ struct ncclProxyInitReq {
 struct ncclProxyInitResp {
   ncclProxyConnection* connection;
   char devShmPath[16]; // shared memory suffix - May or may not be set
+  int poolFd;          // the ops pool's descriptor in the proxy's process when its name is already gone, else -1 (Linux)
 };
 
 ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, int proxyRank,
@@ -1235,8 +1240,13 @@ ncclResult_t ncclProxyConnect(struct ncclComm* comm, int transport, int send, in
   struct ncclTransportComm* tcomm = send ? &ncclTransports[transport]->send : &ncclTransports[transport]->recv;
   if (tcomm->proxyProgress) {
 #if defined(NCCL_OS_LINUX)
-    char poolPath[sizeof("/dev/shm/nccl-XXXXXX")];
-    snprintf(poolPath, sizeof(poolPath), "/dev/shm/nccl-%.6s", resp.devShmPath);
+    char poolPath[32];
+    if (proxyConn->sameProcess && resp.poolFd >= 0) {
+      // The proxy deleted the pool's name (every local rank lives in this process): open it through its descriptor.
+      snprintf(poolPath, sizeof(poolPath), "/proc/self/fd/%d", resp.poolFd);
+    } else {
+      snprintf(poolPath, sizeof(poolPath), "/dev/shm/nccl-%.6s", resp.devShmPath);
+    }
 #elif defined(NCCL_OS_WINDOWS)
     char poolPath[64];
     snprintf(poolPath, sizeof(poolPath), "Local\\nccl-shm-%s", resp.devShmPath);
@@ -1485,6 +1495,51 @@ fail:
   goto exit;
 }
 
+#if defined(NCCL_OS_LINUX)
+// Each proxy's ops pool is a /dev/shm/nccl-XXXXXX file (sizeof(struct ncclProxyOpsPool), about 70 MB). NCCL deletes
+// it once every local rank has attached, at the end of init when cuMem is off, or in ncclCommDestroy. With cuMem on
+// (the default) init keeps it for runtime connections, and a rank attaches only to the proxies that serve one of its
+// connections with proxy progress, so a process that exits without ncclCommDestroy left one file per rank behind at
+// every start, until a reboot (an inference engine restarted often filled RAM and swap with them). Nothing can attach
+// to a pool whose proxy thread has gone, and processes that mapped it keep their mapping, so the process that created
+// a pool deletes its name when it exits. A fork()ed child that exits leaves its parent's pools alone.
+struct proxyPoolAtExit {
+  ncclShmHandle_t handle;
+  pid_t pid;
+};
+static std::mutex& proxyPoolsAtExitMutex() {
+  static std::mutex* m = new std::mutex();  // never destroyed: the exit handler may run after static destructors
+  return *m;
+}
+static std::vector<struct proxyPoolAtExit>& proxyPoolsAtExit() {
+  static std::vector<struct proxyPoolAtExit>* v = new std::vector<struct proxyPoolAtExit>();
+  return *v;
+}
+static void proxyPoolsDeleteAtExit() {
+  std::lock_guard<std::mutex> lock(proxyPoolsAtExitMutex());
+  const pid_t pid = getpid();
+  for (const struct proxyPoolAtExit& p : proxyPoolsAtExit()) {
+    // Deletes the name only while NCCL has not (the attach count above 0), and frees nothing else.
+    if (p.pid == pid) (void)ncclShmUnlink(p.handle);
+  }
+  proxyPoolsAtExit().clear();
+}
+static void proxyPoolAtExitAdd(ncclShmHandle_t handle) {
+  static std::once_flag once;
+  std::call_once(once, [] { atexit(proxyPoolsDeleteAtExit); });
+  std::lock_guard<std::mutex> lock(proxyPoolsAtExitMutex());
+  proxyPoolsAtExit().push_back({handle, getpid()});
+}
+// Before NCCL closes the handle: the exit handler must not touch it afterwards.
+static void proxyPoolAtExitRemove(ncclShmHandle_t handle) {
+  if (handle == NULL) return;
+  std::lock_guard<std::mutex> lock(proxyPoolsAtExitMutex());
+  std::vector<struct proxyPoolAtExit>& v = proxyPoolsAtExit();
+  v.erase(std::remove_if(v.begin(), v.end(), [handle](const struct proxyPoolAtExit& p) { return p.handle == handle; }),
+          v.end());
+}
+#endif
+
 static ncclResult_t proxyProgressInit(struct ncclProxyState* proxyState) {
   struct ncclProxyProgressState* state = &proxyState->progressState;
   if (state->opsPool == NULL) {
@@ -1500,6 +1555,24 @@ static ncclResult_t proxyProgressInit(struct ncclProxyState* proxyState) {
 #endif
     NCCLCHECK(ncclShmOpen(shmPath, sizeof(shmPath), size, (void**)&pool, NULL, proxyState->tpLocalnRanks,
                           &state->handle));
+#if defined(NCCL_OS_LINUX)
+    proxyPoolAtExitAdd(state->handle);
+    // When every local rank of the communicator lives in this process (one process driving all GPUs: Strata, or
+    // ncclCommInitAll), nobody outside can attach, so the name goes now and the ranks here open the pool through its
+    // descriptor (/proc/self/fd/<fd>, sent in the init response). The kernel then frees the pool with the last mapping,
+    // however the process ends: an exit handler does not run when a program leaves through _exit() (Strata's engine
+    // does) or is killed. The attach count drops to 0, so NCCL's own deletes find nothing to do.
+    state->opsPoolFd = -1;
+    if (proxyState->allLocalInProcess) {
+      struct ncclShmHandleInternal* h = (struct ncclShmHandleInternal*)state->handle;
+      if (h != NULL && h->refcount != NULL && unlink(shmPath) == 0) {
+        *h->refcount = 0;
+        state->opsPoolFd = (int)h->shmDesc;
+        INFO(NCCL_PROXY, "Proxy ops pool %s: every local rank in this process, name deleted, attached through fd %d",
+             shmPath, state->opsPoolFd);
+      }
+    }
+#endif
     // Init pool
     pool->nextOps = -1;
 
@@ -1535,6 +1608,9 @@ static void proxyOpsFree(struct ncclProxyState* proxyState) {
   if (state->opsPool) {
     ncclOsUnsetMutexCondShared(state->opsPool->mutex, state->opsPool->cond, &state->opsPool->syncObjectsInitialized);
   }
+#if defined(NCCL_OS_LINUX)
+  proxyPoolAtExitRemove(state->handle);
+#endif
   if (ncclShmClose(state->handle) != ncclSuccess) {
     ATTN("[Service thread] shm close failed");
   }
@@ -1578,6 +1654,17 @@ static ncclResult_t proxyConnInit(struct ncclProxyLocalPeer* peer, struct ncclPr
     NCCLCHECK(proxyProgressInit(proxyState));
     struct ncclProxyProgressState* state = &proxyState->progressState;
     memcpy(resp->devShmPath, state->opsPoolShmSuffix, sizeof(resp->devShmPath));
+    resp->poolFd = -1;
+#if defined(NCCL_OS_LINUX)
+    if (state->opsPoolFd >= 0) {
+      if (req->sameProcess) {
+        resp->poolFd = state->opsPoolFd;
+      } else {
+        WARN("Proxy ops pool: a rank in another process asked for it, but its name was deleted (every local rank "
+             "was in this process)");
+      }
+    }
+#endif
   }
   INFO(NCCL_PROXY, "New proxy %s connection %d from local rank %d, transport %d", (*connection)->send ? "send" : "recv",
        id, (*connection)->tpLocalRank, (*connection)->transport);
@@ -2142,6 +2229,7 @@ ncclResult_t ncclProxyCreate(struct ncclComm* comm) {
     proxyState->tpRank = comm->rank;
     proxyState->tpnRanks = comm->nRanks;
     proxyState->tpLocalnRanks = comm->localRanks;
+    proxyState->allLocalInProcess = comm->intraRanks == comm->localRanks;
     proxyState->cudaDev = comm->cudaDev;
     proxyState->abortFlag = comm->abortFlag;
     proxyState->p2pnChannels = comm->p2pnChannels;
