@@ -66,6 +66,18 @@ static void vramshareFallbackNote(const char* fmt, ...) {
   const char* t = strncmp(text, "VRAMShare: ", 11) == 0 ? text + 11 : text;
   fprintf(stderr, "NCCL VRAMShare: %s (the first pair without VRAMShare in this process; NCCL_DEBUG=WARN shows each)\n", t);
 }
+// NCCL_VRAMSHARE_TIME_HOST is set to see each pair's numbers, so they also go to standard error when NCCL_DEBUG does not
+// print INFO lines (every line: the reader asked for them; with NCCL_DEBUG=INFO they are INFO lines as before).
+static void vramshareTimeSay(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
+static void vramshareTimeSay(const char* fmt, ...) {
+  char text[1024];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(text, sizeof text, fmt, ap);
+  va_end(ap);
+  INFO(NCCL_INIT, "%s", text);
+  if (!ncclDebugShouldLog(NCCL_LOG_INFO, NCCL_INIT, ncclDebugMask)) fprintf(stderr, "NCCL %s\n", text);
+}
 #define VRAMSHARE_FALLBACK(...)            \
   do {                                    \
     WARN(__VA_ARGS__);                    \
@@ -1293,7 +1305,7 @@ bool vramshareTimeHost(VramshareGpu* ga, VramshareGpu* gb, double* hGBs) {
 // VRAMShare (h / v; 0 when a timing failed), for NCCL_VRAMSHARE_TIME_HOST=2.
 double vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb, double w, double r, bool timed) {
   if (!timed && !vramshareTimePair(ga, gb, &w, nullptr)) {
-    INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: timing VRAMShare against host memory failed", a, b);
+    vramshareTimeSay("VRAMShare: CUDA devices %d and %d: timing VRAMShare against host memory failed", a, b);
     return 0;
   }
   if (!timed) r = -1;
@@ -1305,7 +1317,7 @@ double vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb,
   }
   double h = 0;
   if (!vramshareTimeHost(ga, gb, &h)) {
-    INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: timing host memory failed", a, b);
+    vramshareTimeSay("VRAMShare: CUDA devices %d and %d: timing host memory failed", a, b);
     return 0;
   }
   double v = r > w ? r : w;  // VRAMShare's better way
@@ -1313,7 +1325,7 @@ double vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb,
   if (r > 0) snprintf(rs, sizeof rs, ", reading %.2f", r);
   // A card whose push and pull lanes share one queue ran the host route's two hops in turn: that figure is too low.
   bool oneQueue = ga->lanes[0].q == ga->lanes[1].q || gb->lanes[0].q == gb->lanes[1].q;
-  INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d, both ways at once: through VRAMShare writing %.2f GB/s%s, through "
+  vramshareTimeSay("VRAMShare: CUDA devices %d and %d, both ways at once: through VRAMShare writing %.2f GB/s%s, through "
        "host memory %.2f GB/s%s: VRAMShare %.2fx %s (%s)", a, b, w, rs, h,
        oneQueue ? " (one copy queue on a card: its two hops ran in turn)" : "", v >= h ? v / h : h / v,
        v >= h ? "faster" : "slower",
