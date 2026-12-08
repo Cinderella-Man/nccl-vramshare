@@ -1188,13 +1188,20 @@ bool vramshareTimePair(VramshareGpu* ga, VramshareGpu* gb, double* wGBs, double*
 // into host memory on its push lane while it copies from host memory into its memory on its pull lane (a second queue),
 // so each link carries one stream up and one down, as when each card writes into the other through VRAMShare; the two
 // hops overlap fully (NCCL's chunked SHM pipeline at its best). Same sizes, rounds and GB/s as vramshareTimePair.
-bool vramshareTimeHostSetting() {
+// NCCL_VRAMSHARE_TIME_HOST: 0 (default) no timing, 1 time and print, 2 also act on it (step 2, opt-in): a pair where
+// host memory timed at least VRAMSHARE_HOST_MARGIN times faster than VRAMShare's better way goes through host memory,
+// as a refused pair does. Only big gaps (queue 158: the 10x cases first, e.g. two X99 sockets at 0.30 GB/s against
+// 11.4); near-equal pairs keep VRAMShare and its latency. The in-process pair check decides once per pair, so both ends
+// of a connection get the same answer; the pair check across processes does not time yet.
+const double VRAMSHARE_HOST_MARGIN = 2.0;
+int vramshareTimeHostSetting() {
   static int v = -1;
   if (v < 0) {
     const char* e = vramshareEnv("NCCL_VRAMSHARE_TIME_HOST");
-    v = e && atoi(e) == 1;
+    int s = e ? atoi(e) : 0;
+    v = (s == 1 || s == 2) ? s : 0;
   }
-  return v == 1;
+  return v;
 }
 
 // Like runTwo, for one command buffer on each of several (card, lane) pairs at once.
@@ -1280,13 +1287,14 @@ bool vramshareTimeHost(VramshareGpu* ga, VramshareGpu* gb, double* hGBs) {
   return true;
 }
 
-// The comparison for CUDA devices a and b, printed only. w, r: VRAMShare's timings when vramsharePair made them (r < 0:
-// not timed, a chipset or switch in between); otherwise writing is timed here. NCCL_VRAMSHARE_TEST_SLOW_PAIR=<a>,<b>
-// divides that pair's VRAMShare figures by 8 (a made-up slow pair, to see the verdict turn).
-void vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb, double w, double r, bool timed) {
+// The comparison for CUDA devices a and b. w, r: VRAMShare's timings when vramsharePair made them; otherwise writing
+// is timed here (r < 0: not timed, a chipset or switch in between). NCCL_VRAMSHARE_TEST_SLOW_PAIR=<a>,<b> divides that
+// pair's VRAMShare figures by 8 (a made-up slow pair, to see the verdict turn). Returns host memory's lead over
+// VRAMShare (h / v; 0 when a timing failed), for NCCL_VRAMSHARE_TIME_HOST=2.
+double vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb, double w, double r, bool timed) {
   if (!timed && !vramshareTimePair(ga, gb, &w, nullptr)) {
     INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: timing VRAMShare against host memory failed", a, b);
-    return;
+    return 0;
   }
   if (!timed) r = -1;
   const char* ts = vramshareEnv("NCCL_VRAMSHARE_TEST_SLOW_PAIR");
@@ -1298,7 +1306,7 @@ void vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb, d
   double h = 0;
   if (!vramshareTimeHost(ga, gb, &h)) {
     INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: timing host memory failed", a, b);
-    return;
+    return 0;
   }
   double v = r > w ? r : w;  // VRAMShare's better way
   char rs[48] = "";
@@ -1306,9 +1314,12 @@ void vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb, d
   // A card whose push and pull lanes share one queue ran the host route's two hops in turn: that figure is too low.
   bool oneQueue = ga->lanes[0].q == ga->lanes[1].q || gb->lanes[0].q == gb->lanes[1].q;
   INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d, both ways at once: through VRAMShare writing %.2f GB/s%s, through "
-       "host memory %.2f GB/s%s: VRAMShare %.2fx %s (NCCL_VRAMSHARE_TIME_HOST=1: timing only, nothing changes)", a, b, w,
-       rs, h, oneQueue ? " (one copy queue on a card: its two hops ran in turn)" : "", v >= h ? v / h : h / v,
-       v >= h ? "faster" : "slower");
+       "host memory %.2f GB/s%s: VRAMShare %.2fx %s (%s)", a, b, w, rs, h,
+       oneQueue ? " (one copy queue on a card: its two hops ran in turn)" : "", v >= h ? v / h : h / v,
+       v >= h ? "faster" : "slower",
+       vramshareTimeHostSetting() == 1 ? "NCCL_VRAMSHARE_TIME_HOST=1: timing only, nothing changes"
+                                       : "NCCL_VRAMSHARE_TIME_HOST=2: host memory only when at least 2x faster");
+  return v > 0 ? h / v : 0;
 }
 
 struct VramsharePair {
@@ -1396,7 +1407,17 @@ VramsharePair vramsharePair(int devA, int devB) {
            "root ports; %s has a chipset or switch in between)", a, b, vramshareOnRootPort(busA) ? busB : busA);
     }
   }
-  if (check && vramshareTimeHostSetting()) vramshareTimeHostReport(a, b, ga, gb, tw, tr2, timed);
+  if (check && vramshareTimeHostSetting()) {
+    double lead = vramshareTimeHostReport(a, b, ga, gb, tw, tr2, timed);
+    if (vramshareTimeHostSetting() == 2 && lead >= VRAMSHARE_HOST_MARGIN) {
+      VRAMSHARE_FALLBACK("VRAMShare: CUDA devices %d (%s) and %d (%s): host memory timed %.1fx faster than VRAMShare "
+                         "(NCCL_VRAMSHARE_TIME_HOST=2). This pair goes through host memory instead", a, busA, b, busB,
+                         lead);
+      p.ok = false;
+      p.pull = false;
+      return p;
+    }
+  }
   VramshareLink la = vramshareLink(a), lb = vramshareLink(b);
   if (p.order == VRAMSHARE_ORDER_RELEASE) {
     // release forced: warn about what is known to break it on this pair. A card that saves power runs its link slow
