@@ -1137,6 +1137,7 @@ void recordCopies(VkCommandBuffer cb, VkBuffer from, VkBuffer to, VkDeviceSize b
 
 // Times both ways between two cards of this process, both at once: each writes into the other's memory, then each
 // reads from the other's. A warm-up round (idle cards run their links slow), then the best of VRAMSHARE_TIME_ROUNDS; GB/s over both cards' bytes. false if anything failed (then: write mode).
+// rGBs == nullptr: writing only (two cards behind a chipset must not read each other: see above).
 bool vramshareTimePair(VramshareGpu* ga, VramshareGpu* gb, double* wGBs, double* rGBs) {
   const VkDeviceSize T = VRAMSHARE_TIME_BYTES;
   const int N = VRAMSHARE_TIME_COPIES;
@@ -1155,7 +1156,7 @@ bool vramshareTimePair(VramshareGpu* ga, VramshareGpu* gb, double* wGBs, double*
     VkResult r1 = runTwo(ga, [&](VkCommandBuffer cb) { recordCopies(cb, srcA.b, impB.b, T, N); },
                          gb, [&](VkCommandBuffer cb) { recordCopies(cb, srcB.b, impA.b, T, N); }, &sec);
     if (r1 == VK_SUCCESS && round > 0 && sec < bestW) bestW = sec;
-    VkResult r2 = r1 != VK_SUCCESS ? r1
+    VkResult r2 = r1 != VK_SUCCESS || rGBs == nullptr ? r1
                   : runTwo(ga, [&](VkCommandBuffer cb) { recordCopies(cb, impB.b, srcA.b, T, N); },
                            gb, [&](VkCommandBuffer cb) { recordCopies(cb, impA.b, srcB.b, T, N); }, &sec);
     if (r2 == VK_SUCCESS && round > 0 && sec < bestR) bestR = sec;
@@ -1174,8 +1175,140 @@ bool vramshareTimePair(VramshareGpu* ga, VramshareGpu* gb, double* wGBs, double*
   }
   if (!ok) return false;
   *wGBs = 2.0 * N * T / bestW / 1e9;
-  *rGBs = 2.0 * N * T / bestR / 1e9;
+  if (rGBs) *rGBs = 2.0 * N * T / bestR / 1e9;
   return true;
+}
+
+// ------------------------------------------------------------ VRAMShare or host memory: timing both (queue 158, step 1)
+// The question a reader cannot answer: is this pair faster through VRAMShare or through host memory, as stock NCCL
+// takes it (its SHM transport: the sender writes into pinned host memory, the receiver reads it, chunk after chunk)?
+// Two cards on CPUs nobody measured, x4 split slots, chipset slots, slow risers. NCCL_VRAMSHARE_TIME_HOST=1 times the
+// host-memory route beside VRAMShare's for every pair of this process that passed the check and prints both; nothing
+// is decided from it yet. The host route, both cards at once as a ring moves data: each card copies from its memory
+// into host memory on its push lane while it copies from host memory into its memory on its pull lane (a second queue),
+// so each link carries one stream up and one down, as when each card writes into the other through VRAMShare; the two
+// hops overlap fully (NCCL's chunked SHM pipeline at its best). Same sizes, rounds and GB/s as vramshareTimePair.
+bool vramshareTimeHostSetting() {
+  static int v = -1;
+  if (v < 0) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_TIME_HOST");
+    v = e && atoi(e) == 1;
+  }
+  return v == 1;
+}
+
+// Like runTwo, for one command buffer on each of several (card, lane) pairs at once.
+struct VramshareTimedJob {
+  VramshareGpu* g;
+  int lane;
+  VkBuffer from, to;
+};
+VkResult runJobs(std::vector<VramshareTimedJob>& jobs, VkDeviceSize bytes, int n, double* sec) {
+  struct One { VkCommandPool pool{}; VkCommandBuffer cb{}; VkFence fence{}; };
+  std::vector<One> o(jobs.size());
+  VkResult r = VK_SUCCESS;
+  for (size_t i = 0; i < jobs.size() && r == VK_SUCCESS; i++) {
+    VramshareGpu* g = jobs[i].g;
+    VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpi.queueFamilyIndex = g->lanes[jobs[i].lane].qf;
+    r = vkCreateCommandPool(g->dev, &cpi, nullptr, &o[i].pool);
+    VkCommandBufferAllocateInfo ai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    ai.commandPool = o[i].pool;
+    ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    ai.commandBufferCount = 1;
+    if (r == VK_SUCCESS) r = vkAllocateCommandBuffers(g->dev, &ai, &o[i].cb);
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    if (r == VK_SUCCESS) r = vkCreateFence(g->dev, &fci, nullptr, &o[i].fence);
+    if (r == VK_SUCCESS) {
+      VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+      vkBeginCommandBuffer(o[i].cb, &bi);
+      recordCopies(o[i].cb, jobs[i].from, jobs[i].to, bytes, n);
+      vkEndCommandBuffer(o[i].cb);
+    }
+  }
+  uint64_t t0 = clockNano();
+  for (size_t i = 0; i < jobs.size() && r == VK_SUCCESS; i++) {
+    VramshareLane* l = &jobs[i].g->lanes[jobs[i].lane];
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &o[i].cb;
+    std::lock_guard<std::mutex> lk(*l->lock);
+    r = vkQueueSubmit(l->q, 1, &si, o[i].fence);
+  }
+  for (size_t i = 0; i < jobs.size() && r == VK_SUCCESS; i++)
+    r = vkWaitForFences(jobs[i].g->dev, 1, &o[i].fence, VK_TRUE, 10ull * 1000 * 1000 * 1000);
+  *sec = (clockNano() - t0) / 1e9;
+  if (r == VK_TIMEOUT) return r;  // the copies may still run: leave everything alone
+  for (size_t i = 0; i < jobs.size(); i++) {
+    if (o[i].fence) vkDestroyFence(jobs[i].g->dev, o[i].fence, nullptr);
+    if (o[i].pool) vkDestroyCommandPool(jobs[i].g->dev, o[i].pool, nullptr);
+  }
+  return r;
+}
+
+bool vramshareTimeHost(VramshareGpu* ga, VramshareGpu* gb, double* hGBs) {
+  const VkDeviceSize T = VRAMSHARE_TIME_BYTES;
+  const int N = VRAMSHARE_TIME_COPIES;
+  VramshareMem vA, vB, outA, outB, inA, inB;  // video memory; host memory each card writes into / reads from
+  void *m1 = nullptr, *m2 = nullptr, *m3 = nullptr, *m4 = nullptr;
+  bool ok = allocPlain(ga, T, false, vA, nullptr) == VK_SUCCESS && allocPlain(gb, T, false, vB, nullptr) == VK_SUCCESS &&
+            allocPlain(ga, T, true, outA, &m1) == VK_SUCCESS && allocPlain(gb, T, true, outB, &m2) == VK_SUCCESS &&
+            allocPlain(ga, T, true, inA, &m3) == VK_SUCCESS && allocPlain(gb, T, true, inB, &m4) == VK_SUCCESS;
+  bool stuck = false;
+  double best = 1e30, sec = 0;
+  for (int round = 0; ok && round < 1 + VRAMSHARE_TIME_ROUNDS; round++) {
+    std::vector<VramshareTimedJob> jobs = {{ga, 0, vA.b, outA.b}, {ga, 1, inA.b, vA.b},
+                                           {gb, 0, vB.b, outB.b}, {gb, 1, inB.b, vB.b}};
+    VkResult r = runJobs(jobs, T, N, &sec);
+    if (r == VK_SUCCESS && round > 0 && sec < best) best = sec;
+    if (r != VK_SUCCESS) {
+      ok = false;
+      stuck = r == VK_TIMEOUT;
+    }
+  }
+  if (!stuck) {
+    freeMem(ga, vA);
+    freeMem(gb, vB);
+    freeMem(ga, outA);
+    freeMem(gb, outB);
+    freeMem(ga, inA);
+    freeMem(gb, inB);
+  }
+  if (!ok) return false;
+  *hGBs = 2.0 * N * T / best / 1e9;
+  return true;
+}
+
+// The comparison for CUDA devices a and b, printed only. w, r: VRAMShare's timings when vramsharePair made them (r < 0:
+// not timed, a chipset or switch in between); otherwise writing is timed here. NCCL_VRAMSHARE_TEST_SLOW_PAIR=<a>,<b>
+// divides that pair's VRAMShare figures by 8 (a made-up slow pair, to see the verdict turn).
+void vramshareTimeHostReport(int a, int b, VramshareGpu* ga, VramshareGpu* gb, double w, double r, bool timed) {
+  if (!timed && !vramshareTimePair(ga, gb, &w, nullptr)) {
+    INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: timing VRAMShare against host memory failed", a, b);
+    return;
+  }
+  if (!timed) r = -1;
+  const char* ts = vramshareEnv("NCCL_VRAMSHARE_TEST_SLOW_PAIR");
+  int sa = -1, sb = -1;
+  if (ts && sscanf(ts, "%d,%d", &sa, &sb) == 2 && ((sa == a && sb == b) || (sa == b && sb == a))) {
+    w /= 8;
+    if (r > 0) r /= 8;
+  }
+  double h = 0;
+  if (!vramshareTimeHost(ga, gb, &h)) {
+    INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: timing host memory failed", a, b);
+    return;
+  }
+  double v = r > w ? r : w;  // VRAMShare's better way
+  char rs[48] = "";
+  if (r > 0) snprintf(rs, sizeof rs, ", reading %.2f", r);
+  // A card whose push and pull lanes share one queue ran the host route's two hops in turn: that figure is too low.
+  bool oneQueue = ga->lanes[0].q == ga->lanes[1].q || gb->lanes[0].q == gb->lanes[1].q;
+  INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d, both ways at once: through VRAMShare writing %.2f GB/s%s, through "
+       "host memory %.2f GB/s%s: VRAMShare %.2fx %s (NCCL_VRAMSHARE_TIME_HOST=1: timing only, nothing changes)", a, b, w,
+       rs, h, oneQueue ? " (one copy queue on a card: its two hops ran in turn)" : "", v >= h ? v / h : h / v,
+       v >= h ? "faster" : "slower");
 }
 
 struct VramsharePair {
@@ -1242,10 +1375,15 @@ VramsharePair vramsharePair(int devA, int devB) {
   }
   p.ok = true;
   p.order = vramshareOrderSetting();
+  double tw = 0, tr2 = 0;
+  bool timed = false;
   if (check && vramshareAutoPullAllowed()) {
     if (vramshareOnRootPort(busA) && vramshareOnRootPort(busB)) {
       double w = 0, r = 0;
       if (vramshareTimePair(ga, gb, &w, &r)) {
+        tw = w;
+        tr2 = r;
+        timed = true;
         p.pull = r >= VRAMSHARE_PULL_MARGIN * w;
         INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d, both ways at once: writing across %.2f GB/s, reading across "
              "%.2f GB/s: %s", a, b, w, r, p.pull ? "read mode (each card fetches its data; NCCL_VRAMSHARE_AUTO_PULL=0 "
@@ -1258,6 +1396,7 @@ VramsharePair vramsharePair(int devA, int devB) {
            "root ports; %s has a chipset or switch in between)", a, b, vramshareOnRootPort(busA) ? busB : busA);
     }
   }
+  if (check && vramshareTimeHostSetting()) vramshareTimeHostReport(a, b, ga, gb, tw, tr2, timed);
   VramshareLink la = vramshareLink(a), lb = vramshareLink(b);
   if (p.order == VRAMSHARE_ORDER_RELEASE) {
     // release forced: warn about what is known to break it on this pair. A card that saves power runs its link slow
