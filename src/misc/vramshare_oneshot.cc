@@ -339,14 +339,25 @@ ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
   me->fd = -1;
   const bool allowed = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT", 1) != 0;
   const bool p2p = allowed && vsOneShotSetting("NCCL_P2P_USE_CUDA_MEMCPY", 0) == 0 && ncclVramshareP2pPcieOk(comm);
-  // VRAMShare's direct lane: only where CUDA P2P does not carry the pair (the kind above stays as released)
+  // VRAMShare's direct lane: only where CUDA P2P does not carry the pair (the kind above stays as released). Off by
+  // default on a write-only host (an Intel client CPU, vramshareWriteOnlyHost): on a Core i9-10900KF with an RTX 3060
+  // and an RTX 3090 (2026-12-15), one process driving both cards in CUDA graphs hung in its first size (ncclmp -S
+  // --graph stale, 64 KiB, 1000 calls back to back, twice), while across processes, and in one process without graphs,
+  // every element was right; with this one-shot off the same run passed. NCCL_VRAMSHARE_ONESHOT_DIRECT=1 turns it on
+  // there. Both ranks of a pair are on one host, so they decide alike.
   const char* directWhy = nullptr;
-  const bool direct = !p2p && allowed && vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT_DIRECT", 1) != 0 &&
+  const char* odEnv = getenv("NCCL_VRAMSHARE_ONESHOT_DIRECT");
+  const bool woOff = !(odEnv && *odEnv) && vramshareWriteOnlyHost();
+  const bool direct = !p2p && allowed && !woOff && vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT_DIRECT", 1) != 0 &&
                       ncclVramshareDirectPair(comm, other, &directWhy);
   me->kind = p2p ? 1 : direct ? 2 : 0;
   me->on = me->kind != 0;
   if (me->kind == 0 && allowed && directWhy && ncclVramshareCommDirect(comm) && comm->rank == 0)
     INFO(NCCL_INIT, "VRAMShare fork: one-shot all-reduce on VRAMShare's direct lane not used: %s", directWhy);
+  if (me->kind == 0 && allowed && !p2p && woOff && ncclVramshareCommDirect(comm) && comm->rank == 0)
+    INFO(NCCL_INIT, "VRAMShare fork: one-shot all-reduce on VRAMShare's direct lane not used: off by default on a "
+         "write-only host (it hung in CUDA graphs with both cards in one process; NCCL_VRAMSHARE_ONESHOT_DIRECT=1 turns "
+         "it on)");
   if (me->kind == 2) {
     me->minBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT_DIRECT_MIN", 8192);
     me->maxBytes = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT_DIRECT_MAX", 1048576);

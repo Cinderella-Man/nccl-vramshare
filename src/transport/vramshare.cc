@@ -25,6 +25,8 @@
  * Direct mode (NCCL_VRAMSHARE_DIRECT=1 on every rank): no copy engine; the receiver's buffers are mapped for the sender's
  * CUDA through VRAMShare's import, and NCCL's kernels store into them, every protocol (see vramshareCudaImport). With
  * NCCL_VRAMSHARE_SPLIT_BYTES only the small lane's companion goes direct; the large lane keeps the copy engines.
+ * On a write-only host (an Intel client CPU: peer writes cross its root ports, peer reads do not; vramshareWriteOnlyHost)
+ * the pair check does without the read back, read mode is never chosen, and direct mode is the default on every lane.
  *
  * SPDX-License-Identifier: Apache-2.0 (as NCCL)
  *************************************************************************/
@@ -92,6 +94,7 @@ static void vramshareTimeSay(const char* fmt, ...) {
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -124,12 +127,91 @@ int64_t ncclParamVramshareTransport() {
   return r;
 }
 
-// NCCL_VRAMSHARE_DIRECT=1: CUDA stores into VRAMShare-imported memory instead of copy engines (direct mode, below)
+// ------------------------------------------------------------ write-only hosts: Intel client CPUs
+// An Intel client CPU (Core, and the Xeon E3, E and W-1x00 on the same dies) from Sandy Bridge on forwards peer writes
+// between its PCIe root ports but not peer reads: NVIDIA, "Intel client CPUs are known to only support PCIe P2P writes"
+// (NVIDIA/open-gpu-kernel-modules#1253); Intel's client datasheets list only posted writes between the ports. Measured
+// 2026-12-15 on a Core i9-10900KF (Comet Lake) with an RTX 3060 and an RTX 3090 on its root ports 00:01.0 and 00:01.1
+// (x8 each, PCIe 3.0), through VRAMShare's dma-buf: writes across 6.58 GB/s both ways, every word right; reads across
+// every word wrong, at an impossible 10 GB/s (the root complex answers them), without a kernel line. The list is the
+// P2P guide's patched driver's (_p2pIsIntelClientCpu, p2p_caps.c) and VRAMShare's which-setup.py's: family 6 from Sandy
+// Bridge to Wildcat Lake-L, family 18 Nova Lake. Not in it, so not write-only: the server dies with their HEDT and
+// workstation parts (X99 with a Xeon E5 v4 reads across fine), the Atoms, and models newer than the list.
+// On such a host a pair of cards on two of its root ports is write-only (vramshareWriteOnlyPair): the pair check writes
+// and lets the owner check its own memory, without the read back; read mode is never timed (reads that never travel
+// look fast); and direct mode is the default, on every lane (NCCL's kernels store into the other card and never load
+// from it, while the copy engines' readback ordering needs a read across). NCCL_VRAMSHARE_DIRECT=0 sends those pairs
+// through host memory instead. NCCL_VRAMSHARE_WRITE_ONLY=1 treats any host and every pair as write-only (for testing on
+// a host that reads), 0 never.
+static bool vramshareIntelClientModel(int family, int model) {
+  if (family == 18) return model == 0x01 || model == 0x03;  // Nova Lake, Nova Lake-L
+  if (family != 6) return false;
+  static const int models[] = {0x2a, 0x3a, 0x3c, 0x45, 0x46, 0x3d, 0x47, 0x4e, 0x5e, 0x8e, 0x9e, 0xa5,
+                               0xa6, 0x66, 0x7d, 0x7e, 0xa7, 0x8c, 0x8d, 0x8a, 0x97, 0x9a, 0xb7, 0xba,
+                               0xbf, 0xd7, 0xac, 0xaa, 0xc5, 0xc6, 0xb5, 0xbd, 0xcc, 0xd5};
+  for (int m : models)
+    if (m == model) return true;
+  return false;
+}
+// "family F, model 0xMM" when this host's CPU is an Intel client part (the first processor of /proc/cpuinfo), else "".
+const std::string& vramshareIntelClientCpu() {
+  static const std::string s = [] {
+    FILE* f = fopen("/proc/cpuinfo", "r");
+    if (f == nullptr) return std::string();
+    char line[512], vendor[64] = "";
+    int family = -1, model = -1;
+    while (fgets(line, sizeof line, f)) {
+      if (line[0] == '\n') break;  // the first processor's block only
+      char* colon = strchr(line, ':');
+      if (colon == nullptr) continue;
+      char* end = colon;
+      while (end > line && isspace((unsigned char)end[-1])) end--;
+      *end = 0;
+      char* v = colon + 1;
+      while (isspace((unsigned char)*v)) v++;
+      v[strcspn(v, "\n")] = 0;
+      if (strcmp(line, "vendor_id") == 0) snprintf(vendor, sizeof vendor, "%s", v);
+      else if (strcmp(line, "cpu family") == 0) family = atoi(v);
+      else if (strcmp(line, "model") == 0) model = atoi(v);
+    }
+    fclose(f);
+    char buf[64] = "";
+    if (strcmp(vendor, "GenuineIntel") == 0 && vramshareIntelClientModel(family, model))
+      snprintf(buf, sizeof buf, "family %d, model 0x%02x", family, model);
+    return std::string(buf);
+  }();
+  return s;
+}
+// NCCL_VRAMSHARE_WRITE_ONLY: -1 unset or auto (an Intel client CPU), 0 never, 1 always.
+int vramshareWriteOnlySetting() {
+  static int v = -2;
+  if (v == -2) {
+    const char* e = vramshareEnv("NCCL_VRAMSHARE_WRITE_ONLY");
+    v = (e == nullptr || e[0] == 0 || strcasecmp(e, "auto") == 0) ? -1 : (atoi(e) != 0 ? 1 : 0);
+  }
+  return v;
+}
+bool vramshareWriteOnlyHost() {
+  int s = vramshareWriteOnlySetting();
+  return s == 1 || (s < 0 && !vramshareIntelClientCpu().empty());
+}
+
+// NCCL_VRAMSHARE_DIRECT=1: CUDA stores into VRAMShare-imported memory instead of copy engines (direct mode, below).
+// Unset: on with the transport on a write-only host (above), else off.
 int vramshareDirectSetting() {
   static int v = -1;
   if (v < 0) {
     const char* e = vramshareEnv("NCCL_VRAMSHARE_DIRECT");
-    v = (e && atoi(e) != 0) ? 1 : 0;
+    if (e != nullptr) {
+      v = atoi(e) != 0 ? 1 : 0;
+    } else {
+      v = (ncclParamVramshareTransport() != 0 && vramshareWriteOnlyHost()) ? 1 : 0;
+      if (v)
+        INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: %s%s: peer reads do not cross this host's root ports, so direct mode "
+             "(CUDA stores into the other card) is on by default; NCCL_VRAMSHARE_DIRECT=0 sends the pairs across them "
+             "through host memory", vramshareWriteOnlySetting() == 1 ? "NCCL_VRAMSHARE_WRITE_ONLY=1" : "an Intel client CPU, ",
+             vramshareWriteOnlySetting() == 1 ? "" : vramshareIntelClientCpu().c_str());
+    }
   }
   return v;
 }
@@ -177,11 +259,13 @@ bool ncclVramshareIsSmallLane(const struct ncclComm* comm) {
 // fastest way for them (vLLM decode on two RTX 3090s: as fast as CUDA P2P). The large lane keeps the copy engines,
 // which move large steps faster over slow links and leave the GPU's cores to the program (Tesla V100 + RTX 3090 on
 // x4 Gen3: 2.75 against 2.42-2.50 GB/s at 128 MiB; GPT training -18 % per step against host memory, direct -3 %).
+// On a write-only host both lanes go direct: the copy engines confirm each step with a read across, which it does not
+// carry. Both ends of a VRAMShare connection are on one host, so they decide alike.
 bool ncclVramshareCommDirect(const struct ncclComm* comm) {
   if (!vramshareDirectSetting() || comm == nullptr || comm->peerInfo == nullptr) return false;
   for (int r = 0; r < comm->nRanks; r++)
     if (!comm->peerInfo[r].vramshareDirect) return false;
-  if (vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") != NULL) return ncclVramshareIsSmallLane(comm);
+  if (vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") != NULL && !vramshareWriteOnlyHost()) return ncclVramshareIsSmallLane(comm);
   return true;
 }
 
@@ -821,7 +905,9 @@ VkResult runOnce(VramshareGpu* g, F rec) {
 
 // Card w writes `pattern` over 4 MiB of card r's memory through VRAMShare and reads the last 16 bytes back across; card r
 // then reads its own memory. Returns "" when every word landed and the read-back saw them, else what went wrong.
-std::string probeDirection(VramshareGpu* w, VramshareGpu* r, uint32_t pattern) {
+// readBack false (a write-only pair, vramshareWriteOnlyPair): no read across; since w's fence alone does not say that
+// its writes have landed, card r looks again a few times, 2 ms apart, before it calls a word lost.
+std::string probeDirection(VramshareGpu* w, VramshareGpu* r, uint32_t pattern, bool readBack = true) {
   const VkDeviceSize P = 4 << 20;
   VramshareMem rmem, imp, src, wHost, rHost;
   void *wMap = nullptr, *rMap = nullptr;
@@ -862,9 +948,11 @@ std::string probeDirection(VramshareGpu* w, VramshareGpu* r, uint32_t pattern) {
       transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
       VkBufferCopy across{0, 0, P};
       vkCmdCopyBuffer(cb, src.b, imp.b, 1, &across);
-      transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-      VkBufferCopy back{P - 16, 0, 16};
-      vkCmdCopyBuffer(cb, imp.b, wHost.b, 1, &back);
+      if (readBack) {
+        transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferCopy back{P - 16, 0, 16};
+        vkCmdCopyBuffer(cb, imp.b, wHost.b, 1, &back);
+      }
       transferBarrier(cb, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
     });
     if (vr != VK_SUCCESS) {
@@ -873,7 +961,9 @@ std::string probeDirection(VramshareGpu* w, VramshareGpu* r, uint32_t pattern) {
       stuck = vr == VK_TIMEOUT;
     }
   }
-  if (why.empty()) {
+  size_t missing = 0;
+  const size_t words = P / 4;
+  for (int look = 0; why.empty(); look++) {
     vr = runOnce(r, [&](VkCommandBuffer cb) {
       VkBufferCopy all{0, 0, P};
       vkCmdCopyBuffer(cb, rmem.b, rHost.b, 1, &all);
@@ -883,15 +973,18 @@ std::string probeDirection(VramshareGpu* w, VramshareGpu* r, uint32_t pattern) {
       snprintf(buf, sizeof buf, "reading the result back failed (VkResult %d)", (int)vr);
       why = buf;
       stuck = vr == VK_TIMEOUT;
+      break;
     }
+    const uint32_t* got = (const uint32_t*)rMap;
+    missing = 0;
+    for (size_t i = 0; i < words; i++) missing += got[i] != pattern;
+    if (missing == 0 || readBack || look == 4) break;
+    usleep(2000);
   }
   if (why.empty()) {
-    const uint32_t* got = (const uint32_t*)rMap;
-    size_t words = P / 4, missing = 0;
-    for (size_t i = 0; i < words; i++) missing += got[i] != pattern;
     const uint32_t* back = (const uint32_t*)wMap;
     int badBack = 0;
-    for (int i = 0; i < 4; i++) badBack += back[i] != pattern;
+    for (int i = 0; readBack && i < 4; i++) badBack += back[i] != pattern;
     if (missing) {
       snprintf(buf, sizeof buf, "%zu of %zu words written across did not land", missing, words);
       why = buf;
@@ -1093,6 +1186,30 @@ bool vramshareAcrossIntelIoh(const char* busA, const char* busB, std::string* wh
   snprintf(buf, sizeof buf, "the cards sit on two Intel CPU sockets (root ports %s [8086:%04x] and %s [8086:%04x]), "
            "which pass peer traffic slower than host memory does (CUDA P2P is refused there too); "
            "NCCL_VRAMSHARE_CROSS_SOCKET=1 takes the pair anyway", ra.at, ra.device, rb.at, rb.device);
+  *why = buf;
+  return true;
+}
+
+// A pair that must not be read across (vramshareWriteOnlyHost, at the top): on an Intel client CPU, two cards whose root
+// ports are both Intel's and differ. Cards below one PCIe switch have one root port: their traffic turns at the switch
+// and reads fine (as in the patched driver's _p2pIsAcrossIntelClientRootPorts); a card whose root port is unknown (as
+// in most VMs) does not count. A card behind the chipset counts: its root port is the chipset's (reads across returned
+// 0xffffffff on a reader's B460 board). With NCCL_VRAMSHARE_WRITE_ONLY=1 every pair. Both ends read the same sysfs
+// and CPU, so they decide alike.
+bool vramshareWriteOnlyPair(const char* busA, const char* busB, std::string* why) {
+  int s = vramshareWriteOnlySetting();
+  if (s == 0) return false;
+  if (s == 1) {
+    *why = "NCCL_VRAMSHARE_WRITE_ONLY=1";
+    return true;
+  }
+  const std::string& cpu = vramshareIntelClientCpu();
+  if (cpu.empty()) return false;
+  VramshareRootPort ra = vramshareRootPort(busA), rb = vramshareRootPort(busB);
+  if (!ra.known || !rb.known || ra.vendor != 0x8086 || rb.vendor != 0x8086 || strcmp(ra.at, rb.at) == 0) return false;
+  char buf[256];
+  snprintf(buf, sizeof buf, "an Intel client CPU (%s) with the cards on two of its root ports (%s and %s), which carry "
+           "writes between cards but not reads", cpu.c_str(), ra.at, rb.at);
   *why = buf;
   return true;
 }
@@ -1339,6 +1456,7 @@ struct VramsharePair {
   int order = VRAMSHARE_ORDER_READBACK;
   bool pull = false;          // both receivers fetch their data (the automatic choice)
   int direct = -1;            // direct mode's CUDA import both ways (vramsharePairDirect): -1 not tried, 0 fails, 1 works
+  bool writeOnly = false;     // nothing may be read across (vramshareWriteOnlyPair): direct mode only
 };
 std::mutex g_pairMu;
 std::map<std::pair<int, int>, VramsharePair> g_pairs;
@@ -1380,11 +1498,13 @@ VramsharePair vramsharePair(int devA, int devB) {
   }
   uint32_t pattern = 0x5d3a0000u ^ ((uint32_t)a << 12) ^ ((uint32_t)b << 4) ^ (uint32_t)getpid();
   if (pattern == 0) pattern = 0x5d3a5d3a;
+  std::string wo;
+  const bool writeOnly = vramshareWriteOnlyPair(busA, busB, &wo);
   if (check) {
-    std::string why = probeDirection(ga, gb, pattern);
+    std::string why = probeDirection(ga, gb, pattern, !writeOnly);
     int from = a, to = b;
     if (why.empty()) {
-      why = probeDirection(gb, ga, ~pattern);
+      why = probeDirection(gb, ga, ~pattern, !writeOnly);
       from = b;
       to = a;
     }
@@ -1397,11 +1517,14 @@ VramsharePair vramsharePair(int devA, int devB) {
     }
   }
   p.ok = true;
+  p.writeOnly = writeOnly;
   p.order = vramshareOrderSetting();
   double tw = 0, tr2 = 0;
   bool timed = false;
   if (check && vramshareAutoPullAllowed()) {
-    if (vramshareOnRootPort(busA) && vramshareOnRootPort(busB)) {
+    if (writeOnly) {
+      INFO(NCCL_INIT, "VRAMShare: CUDA devices %d and %d: write mode, nothing read across (%s)", a, b, wo.c_str());
+    } else if (vramshareOnRootPort(busA) && vramshareOnRootPort(busB)) {
       double w = 0, r = 0;
       if (vramshareTimePair(ga, gb, &w, &r)) {
         tw = w;
@@ -1437,8 +1560,8 @@ VramsharePair vramsharePair(int devA, int devB) {
     for (int i = 0; check && i < 3 && (!vramshareLinkFast(la) || !vramshareLinkFast(lb)) &&
                     ((la.known && la.gts < 8.0 && la.maxGts >= 8.0) || (lb.known && lb.gts < 8.0 && lb.maxGts >= 8.0));
          i++) {
-      probeDirection(ga, gb, pattern);
-      probeDirection(gb, ga, ~pattern);
+      probeDirection(ga, gb, pattern, !writeOnly);
+      probeDirection(gb, ga, ~pattern, !writeOnly);
       la = vramshareLink(a);
       lb = vramshareLink(b);
     }
@@ -1457,9 +1580,27 @@ VramsharePair vramsharePair(int devA, int devB) {
     }
   }
   INFO(NCCL_INIT, "VRAMShare: CUDA devices %d (%s) and %d (%s): %s; slowest links %.1f GT/s x%d (%s), %.1f GT/s x%d (%s); "
-       "ordering %s%s", a, busA, b, busB, check ? "writes and read-backs across checked both ways" : "not checked",
-       la.gts, la.width, la.at, lb.gts, lb.width, lb.at, vramshareOrderName(p.order), p.pull ? ", read mode" : "");
+       "ordering %s%s", a, busA, b, busB,
+       !check ? "not checked" : writeOnly ? "writes across checked both ways (write-only: no read back)"
+                                          : "writes and read-backs across checked both ways",
+       la.gts, la.width, la.at, lb.gts, lb.width, lb.at,
+       writeOnly ? "none needed (direct mode only)" : vramshareOrderName(p.order), p.pull ? ", read mode" : "");
   return p;
+}
+
+// A write-only pair (vramshareWriteOnlyPair) on a communicator that is not in direct mode: the copy engines confirm each
+// step with a read across, so the pair goes through host memory. Said once per pair.
+void vramshareWriteOnlyNoDirect(int devA, int devB) {
+  int a = devA < devB ? devA : devB, b = devA < devB ? devB : devA;
+  static std::mutex mu;
+  static std::set<std::pair<int, int>> said;
+  {
+    std::lock_guard<std::mutex> lk(mu);
+    if (!said.insert(std::make_pair(a, b)).second) return;
+  }
+  VRAMSHARE_FALLBACK("VRAMShare: CUDA devices %d and %d: nothing may be read across between them, and the copy engines "
+                     "confirm each step with a read across; direct mode is off here (NCCL_VRAMSHARE_DIRECT=0, or a rank "
+                     "without it). This pair goes through host memory instead", a, b);
 }
 
 // Direct mode for CUDA devices a and b in this process: each imports a region of the other's memory with CUDA
@@ -1515,8 +1656,9 @@ uint32_t vramshareProbePattern(uint64_t commHash, int writer, int owner) {
 }
 
 // Writer half: imports `fd` (the owner's region; owned here from now on), writes `pattern` over it with w's copy
-// engine and reads the last 16 bytes back across. "" when the read-back saw the pattern.
-std::string probeWrite(VramshareGpu* w, int fd, uint32_t pattern) {
+// engine and reads the last 16 bytes back across. "" when the read-back saw the pattern. readBack false (a write-only
+// pair): writes only, "" when they finished (the owner's half says whether they landed).
+std::string probeWrite(VramshareGpu* w, int fd, uint32_t pattern, bool readBack = true) {
   const VkDeviceSize P = VRAMSHARE_PROBE_BYTES;
   VramshareMem imp, src, wHost;
   void* wMap = nullptr;
@@ -1541,9 +1683,11 @@ std::string probeWrite(VramshareGpu* w, int fd, uint32_t pattern) {
       transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
       VkBufferCopy across{0, 0, P};
       vkCmdCopyBuffer(cb, src.b, imp.b, 1, &across);
-      transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-      VkBufferCopy back{P - 16, 0, 16};
-      vkCmdCopyBuffer(cb, imp.b, wHost.b, 1, &back);
+      if (readBack) {
+        transferBarrier(cb, VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        VkBufferCopy back{P - 16, 0, 16};
+        vkCmdCopyBuffer(cb, imp.b, wHost.b, 1, &back);
+      }
       transferBarrier(cb, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
     });
     if (vr != VK_SUCCESS) {
@@ -1552,7 +1696,7 @@ std::string probeWrite(VramshareGpu* w, int fd, uint32_t pattern) {
       stuck = vr == VK_TIMEOUT;
     }
   }
-  if (why.empty()) {
+  if (why.empty() && readBack) {
     const uint32_t* back = (const uint32_t*)wMap;
     int bad = 0;
     for (int i = 0; i < 4; i++) bad += back[i] != pattern;
@@ -1569,8 +1713,10 @@ std::string probeWrite(VramshareGpu* w, int fd, uint32_t pattern) {
   return why;
 }
 
-// Owner half: copies its own region out and counts the words that are not `pattern`. "" when every word landed.
-std::string probeOwn(VramshareGpu* r, const VramshareMem& region, uint32_t pattern) {
+// Owner half: copies its own region out and counts the words that are not `pattern`. "" when every word landed. looks:
+// how many times to look, 2 ms apart, before a word counts as lost (more than one for a write-only pair, whose writer
+// could not confirm with a read-back that its writes had landed).
+std::string probeOwn(VramshareGpu* r, const VramshareMem& region, uint32_t pattern, int looks = 1) {
   const VkDeviceSize P = VRAMSHARE_PROBE_BYTES;
   VramshareMem rHost;
   void* rMap = nullptr;
@@ -1580,19 +1726,25 @@ std::string probeOwn(VramshareGpu* r, const VramshareMem& region, uint32_t patte
     snprintf(buf, sizeof buf, "allocating the check's buffers failed (VkResult %d)", (int)vr);
     return buf;
   }
-  vr = runOnce(r, [&](VkCommandBuffer cb) {
-    VkBufferCopy all{0, 0, P};
-    vkCmdCopyBuffer(cb, region.b, rHost.b, 1, &all);
-    transferBarrier(cb, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
-  });
-  if (vr != VK_SUCCESS) {
-    snprintf(buf, sizeof buf, "reading the result back failed (VkResult %d)", (int)vr);
-    if (vr != VK_TIMEOUT) freeMem(r, rHost);
-    return buf;
+  const size_t words = P / 4;
+  size_t missing = 0;
+  for (int look = 0; look < looks; look++) {
+    if (look > 0) usleep(2000);
+    vr = runOnce(r, [&](VkCommandBuffer cb) {
+      VkBufferCopy all{0, 0, P};
+      vkCmdCopyBuffer(cb, region.b, rHost.b, 1, &all);
+      transferBarrier(cb, VK_ACCESS_HOST_READ_BIT, VK_PIPELINE_STAGE_HOST_BIT);
+    });
+    if (vr != VK_SUCCESS) {
+      snprintf(buf, sizeof buf, "reading the result back failed (VkResult %d)", (int)vr);
+      if (vr != VK_TIMEOUT) freeMem(r, rHost);
+      return buf;
+    }
+    const uint32_t* got = (const uint32_t*)rMap;
+    missing = 0;
+    for (size_t i = 0; i < words; i++) missing += got[i] != pattern;
+    if (missing == 0) break;
   }
-  const uint32_t* got = (const uint32_t*)rMap;
-  size_t words = P / 4, missing = 0;
-  for (size_t i = 0; i < words; i++) missing += got[i] != pattern;
   freeMem(r, rHost);
   if (missing) {
     snprintf(buf, sizeof buf, "%zu of %zu words written across did not land", missing, words);
@@ -2144,6 +2296,9 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
   char buf[160];
   char meBus[32] = "?";
   int64ToBusId(pi[me].busId, meBus);
+  const bool wantDirect = ncclVramshareCommDirect(comm);
+  std::vector<int8_t> writeOnly(n, 0);  // nothing may be read across (vramshareWriteOnlyPair): both ends decide alike
+  std::vector<std::string> woWhy(n);
   for (int q : peers) {
     if (g == nullptr) {
       why[q] = "no Vulkan device for this GPU";
@@ -2154,6 +2309,12 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
     std::string ioh;
     if (vramshareAcrossIntelIoh(meBus, peerBus, &ioh)) {  // nothing shared: the other end refuses the pair too
       why[q] = ioh;
+      continue;
+    }
+    writeOnly[q] = vramshareWriteOnlyPair(meBus, peerBus, &woWhy[q]) ? 1 : 0;
+    if (writeOnly[q] && !wantDirect) {  // nothing shared: the other end refuses the pair too
+      why[q] = woWhy[q] + "; the copy engines confirm each step with a read across, and direct mode is off here "
+               "(NCCL_VRAMSHARE_DIRECT=0, or a rank without it)";
       continue;
     }
     VkResult vr = allocExportable(g, VRAMSHARE_PROBE_BYTES, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, region[q]);
@@ -2173,7 +2334,6 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
   }
   for (int q : peers) NCCLCHECK(bootstrapSend(bs, q, VRAMSHARE_TAG + 1, &fdOut[q], sizeof(int)));
   for (int q : peers) NCCLCHECK(bootstrapRecv(bs, q, VRAMSHARE_TAG + 1, &fdIn[q], sizeof(int)));
-  const bool wantDirect = ncclVramshareCommDirect(comm);
   for (int q : peers) {  // writer half
     if (fdIn[q] < 0) {
       if (why[q].empty()) why[q] = "the other process could not share its memory (see its warning)";
@@ -2191,7 +2351,7 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
         continue;
       }
     }
-    std::string w = probeWrite(g, fdIn[q], vramshareProbePattern(comm->commHash, me, q));
+    std::string w = probeWrite(g, fdIn[q], vramshareProbePattern(comm->commHash, me, q), !writeOnly[q]);
     if (w.empty()) wrote[q] = 1;
     else if (why[q].empty()) why[q] = "writing into its memory: " + w;
   }
@@ -2199,7 +2359,7 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
   for (int q : peers) {  // owner half, once q's writes are done
     NCCLCHECK(bootstrapRecv(bs, q, VRAMSHARE_TAG + 2, &theyWrote[q], 1));
     if (region[q].m == VK_NULL_HANDLE) continue;
-    std::string o = probeOwn(g, region[q], vramshareProbePattern(comm->commHash, q, me));
+    std::string o = probeOwn(g, region[q], vramshareProbePattern(comm->commHash, q, me), writeOnly[q] ? 5 : 1);
     if (o.empty()) landed[q] = 1;
     else if (why[q].empty()) why[q] = "its writes into this GPU: " + o;
     freeMem(g, region[q]);
@@ -2222,9 +2382,12 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
       nOk++;
       VramshareLink la = vramshareLinkBus(myBus), lb = vramshareLinkBus(qBus);
       if (me < q)
-        INFO(NCCL_INIT, "VRAMShare: rank %d (%s) and rank %d (%s), another process: writes and read-backs across checked "
-             "both ways; slowest links %.1f GT/s x%d (%s), %.1f GT/s x%d (%s); ordering %s", me, myBus, q, qBus, la.gts,
-             la.width, la.at, lb.gts, lb.width, lb.at, vramshareOrderName(order));
+        INFO(NCCL_INIT, "VRAMShare: rank %d (%s) and rank %d (%s), another process: %s; slowest links %.1f GT/s x%d "
+             "(%s), %.1f GT/s x%d (%s); ordering %s", me, myBus, q, qBus,
+             writeOnly[q] ? "writes across checked both ways (write-only: no read back)"
+                          : "writes and read-backs across checked both ways",
+             la.gts, la.width, la.at, lb.gts, lb.width, lb.at,
+             writeOnly[q] ? "none needed (direct mode only)" : vramshareOrderName(order));
       if (order == VRAMSHARE_ORDER_RELEASE && (!vramshareLinkFast(la) || !vramshareLinkFast(lb))) {
         const VramshareLink& s = !vramshareLinkFast(la) ? la : lb;
         WARN("VRAMShare: NCCL_VRAMSHARE_ORDER=release with a slow link at %s (%.1f GT/s x%d), ranks %d and %d: release lets "
@@ -2266,11 +2429,15 @@ ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
     for (int q : order) {
       char qBus[32] = "?";
       int64ToBusId(pi[q].busId, qBus);
-      int8_t mine = vramshareOnRootPort(myBus) && vramshareOnRootPort(qBus), theirs = 0;
+      // a write-only pair is never timed: reads that never reach the other card look fast
+      int8_t mine = !writeOnly[q] && vramshareOnRootPort(myBus) && vramshareOnRootPort(qBus), theirs = 0;
       NCCLCHECK(bootstrapSend(bs, q, VRAMSHARE_TIME_TAG + 5, &mine, 1));
       NCCLCHECK(bootstrapRecv(bs, q, VRAMSHARE_TIME_TAG + 5, &theirs, 1));
       if (!mine || !theirs) {
-        if (me < q)
+        if (me < q && writeOnly[q])
+          INFO(NCCL_INIT, "VRAMShare: rank %d and rank %d: write mode, nothing read across (%s)", me, q,
+               woWhy[q].c_str());
+        else if (me < q)
           INFO(NCCL_INIT, "VRAMShare: rank %d and rank %d: write mode (read mode only between two GPUs directly on CPU "
                "root ports; %s has a chipset or switch in between)", me, q, vramshareOnRootPort(myBus) ? qBus : myBus);
         continue;
@@ -2366,9 +2533,15 @@ static ncclResult_t vramshareCanConnect(int* ret, struct ncclComm* comm, struct 
   if (info1->hostHash != info2->hostHash || info1->busId == info2->busId) return ncclSuccess;  // one host, two GPUs
   if (vramshareSameProcess(info1, info2)) {
     if (info1->cudaDev == info2->cudaDev) return ncclSuccess;
-    *ret = vramsharePair(info1->cudaDev, info2->cudaDev).ok ? 1 : 0;  // the pair check (once per pair)
+    VramsharePair pr = vramsharePair(info1->cudaDev, info2->cudaDev);  // the pair check (once per pair)
+    *ret = pr.ok ? 1 : 0;
+    const bool direct = ncclVramshareCommDirect(comm);
+    if (*ret && pr.writeOnly && !direct) {  // the copy engines need a read across: host memory (SHM) for it
+      vramshareWriteOnlyNoDirect(info1->cudaDev, info2->cudaDev);
+      *ret = 0;
+    }
     // direct mode: the pair also needs CUDA's import of the other card's memory, else host memory (SHM) for it
-    if (*ret && ncclVramshareCommDirect(comm) && !vramsharePairDirect(info1->cudaDev, info2->cudaDev)) *ret = 0;
+    if (*ret && direct && !vramsharePairDirect(info1->cudaDev, info2->cudaDev)) *ret = 0;
     return ncclSuccess;
   }
   // another process: the collective pair check at init (ncclVramshareInitPairs) decided for both ends

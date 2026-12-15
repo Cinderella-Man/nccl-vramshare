@@ -40,6 +40,8 @@ bool ncclVramshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, s
 int vramshareOverP2pSetting();
 const char* vramshareOverP2pName();
 int vramshareDirectSetting();  // VRAMShare fork: NCCL_VRAMSHARE_DIRECT (CUDA stores into VRAMShare-imported memory)
+bool vramshareWriteOnlyHost();  // VRAMShare fork: an Intel client CPU (no peer reads across its root ports), or
+                                // NCCL_VRAMSHARE_WRITE_ONLY=1
 int vramshareOneMsgSetting();  // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG: bytes per channel up to which a two-rank
                                // all-reduce goes in one message (0: off)
 int vramshareOneMsg3Setting(); // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG3: the same for three ranks, in two messages

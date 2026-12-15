@@ -941,9 +941,11 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
   {  // VRAMShare fork: the large lane's Simple buffer this rank wants (ncclComputeBuffSizes uses it only if all agree)
     const char* bs = vramshareEnv("NCCL_VRAMSHARE_BUFFSIZE");
     // direct mode (NCCL_VRAMSHARE_DIRECT=1): kernel stores like CUDA P2P, NCCL's own sizes unless asked
-    // (with NCCL_VRAMSHARE_SPLIT_BYTES the large lane keeps the copy engines, and their 16 MiB)
+    // (with NCCL_VRAMSHARE_SPLIT_BYTES the large lane keeps the copy engines, and their 16 MiB, except on a write-only
+    // host, where both lanes go direct)
     long long v = bs ? strtoll(bs, NULL, 0)
-                     : (vramshareDirectSetting() && vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") == NULL) ? 0 : (16LL << 20);
+                     : (vramshareDirectSetting() &&
+                        (vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") == NULL || vramshareWriteOnlyHost())) ? 0 : (16LL << 20);
     info->vramshareBuffSize = (info->vramshare && ncclGetEnv("NCCL_BUFFSIZE") == NULL && v > 0 && v <= (1LL << 30)) ? v : 0;
   }
   CUCHECK(cuDeviceGetUuid((CUuuid*)&info->gpuUuid, currentDev));
