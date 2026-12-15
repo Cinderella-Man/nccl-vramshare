@@ -106,9 +106,11 @@ static bool vramshareSplitDefault();
 
 // The fork's settings are NCCL_VRAMSHARE_*. DRMShare was renamed VRAMShare in 2026-12: the names from before
 // (NCCL_DRMSHARE_*) are still read when the new one is not set, and the first one a process uses is said once.
-// NCCL_VRAMSHARE_SPLIT_BYTES unset reads as 4194304, the lanes' cut every guide sets, while the transport is on (by
-// itself or with =1) on a host that is not write-only (vramshareSplitDefault); 0 reads as unset: one communicator, no
-// companion (what unset meant before release .7).
+// NCCL_VRAMSHARE_SPLIT_BYTES unset reads as the lanes' cut while the transport is on (by itself or with =1) on a host
+// that is not write-only (vramshareSplitDefault): 4194304, the cut every guide set, or 16777216 with direct mode (its
+// small lane beat the copy engines up to 16 MiB: 8 MiB all-reduces 6.2 against 5.5 GB/s on three RTX 3090s with one
+// behind the chipset, 2.72 against 2.60 on an RTX 3090 behind a chipset + RTX 3060, 2026-12-15); 0 reads as unset: one
+// communicator, no companion (what unset meant before release .7).
 const char* vramshareEnv(const char* name) {
   const char* v = ncclGetEnv(name);
   if (v == nullptr && strncmp(name, "NCCL_VRAMSHARE_", 15) == 0) {
@@ -122,7 +124,7 @@ const char* vramshareEnv(const char* name) {
   }
   if (strcmp(name, "NCCL_VRAMSHARE_SPLIT_BYTES") == 0) {
     if (v != nullptr && strcmp(v, "0") == 0) return nullptr;
-    if (v == nullptr && vramshareSplitDefault()) return "4194304";
+    if (v == nullptr && vramshareSplitDefault()) return vramshareDirectSetting() ? "16777216" : "4194304";
   }
   return v;
 }
@@ -162,7 +164,7 @@ int64_t ncclParamVramshareTransport() {
              o == 2 ? "loaded (readable by root only, taken as on)" : "on",
              vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") == nullptr ? "none: one communicator"
              : ncclGetEnv("NCCL_VRAMSHARE_SPLIT_BYTES") || ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") ? "as set"
-                                                                                                   : "4194304 (the default)");
+             : vramshareDirectSetting() ? "16777216 (the default with direct mode)" : "4194304 (the default)");
     }
   }
   return r;
@@ -279,14 +281,51 @@ bool vramshareWriteOnlyHost() {
   return s == 1 || (s < 0 && !vramshareIntelClientCpu().empty());
 }
 
+// The NVIDIA kernel driver (/proc/driver/nvidia/version) when it is one on which direct mode ran with CUDA importing the
+// other card's memory: NVIDIA's closed 580 (Tesla V100, RTX 3090, RTX 2060, 2026-12-01), 615 (three RTX 3090s), 620
+// (Ubuntu's open modules: an RTX 3060 + RTX 3090 on an Intel Core i9, release .6's write-only default; the P2P guide's
+// 620 build: three RTX 3090s, 2026-12-15). Else "" (580's open modules, 595 and others: not checked).
+static std::string vramshareDirectDriver() {
+  FILE* f = fopen("/proc/driver/nvidia/version", "r");
+  if (f == nullptr) return "";
+  char line[512] = "";
+  bool got = fgets(line, sizeof line, f) != nullptr;
+  fclose(f);
+  if (!got) return "";
+  const bool open = strstr(line, "Open Kernel Module") != nullptr;
+  int major = 0, minor = 0;  // the first "NNN.NN" after a space: "... Kernel Module  620.73.04  Release Build ..."
+  for (const char* q = line; *q && major == 0; q++) {
+    int a = 0, b = 0;
+    if (isdigit((unsigned char)*q) && q > line && q[-1] == ' ' && sscanf(q, "%d.%d", &a, &b) == 2 && a >= 300) {
+      major = a;
+      minor = b;
+    }
+  }
+  const bool ok = (major == 580 && !open) || major == 615 || major == 620;
+  if (!ok) return "";
+  char buf[64];
+  snprintf(buf, sizeof buf, "%d.%d (%s kernel modules)", major, minor, open ? "open" : "closed");
+  return buf;
+}
+
 // NCCL_VRAMSHARE_DIRECT=1: CUDA stores into VRAMShare-imported memory instead of copy engines (direct mode, below).
-// Unset: on with the transport on a write-only host (above), else off.
+// Unset: on with the transport on a write-only host (above), and, with the transport on by itself, on the drivers where
+// direct mode ran (vramshareDirectDriver): its small calls were 2.4-2.8 times as fast as the companion's through host
+// memory at 32-128 KiB (2026-12-15: three RTX 3090s on the P2P guide's 620 build, 3.37 against 1.22 GB/s at 32 KiB;
+// RTX 3090 behind a chipset + RTX 3060 on closed 580, 1.80 against 0.76), with the cut at 16 MiB as fast or faster at
+// every size. A pair whose CUDA import fails the pair check goes through host memory, as with =1: =0 keeps the copy
+// engines for it. Else off.
 int vramshareDirectSetting() {
   static int v = -1;
+  if (v < 0) (void)ncclParamVramshareTransport();  // its first call reads the cut, which asks for this setting
   if (v < 0) {
     const char* e = vramshareEnv("NCCL_VRAMSHARE_DIRECT");
     if (e != nullptr) {
       v = atoi(e) != 0 ? 1 : 0;
+    } else if (vramshareTransportIsAuto() && !vramshareWriteOnlyHost() && !vramshareDirectDriver().empty()) {
+      v = 1;
+      INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: direct mode on by itself: driver %s, where CUDA's import of the other card's "
+           "memory was checked; NCCL_VRAMSHARE_DIRECT=0 keeps the copy engines", vramshareDirectDriver().c_str());
     } else {
       v = (ncclParamVramshareTransport() != 0 && vramshareWriteOnlyHost()) ? 1 : 0;
       if (v)

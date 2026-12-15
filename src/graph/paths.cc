@@ -304,6 +304,8 @@ NCCL_PARAM(IgnoreDisabledP2p, "IGNORE_DISABLED_P2P", 0);
 
 static int ncclTopoUserP2pLevel = -1; // Initially "uninitialized".  When initialized but unset, changes to -2.
 
+NCCL_PARAM(VramshareAmdP2p, "VRAMSHARE_AMD_P2P", 1);  // VRAMShare fork: ncclTopoCheckP2p, three or more GPUs on AMD
+
 // Gets the user-provided value of NCCL_P2P_LEVEL/NCCL_P2P_DISABLE.  If the user did not provide any, the value
 // of the "level" argument is left unchanged.
 ncclResult_t ncclGetUserP2pLevel(int* level) {
@@ -387,6 +389,15 @@ ncclResult_t ncclTopoCheckP2p(struct ncclComm* comm, struct ncclTopoSystem* syst
   // Allow P2P between pairs of GPU devices on AMD systems
   if ((arch == NCCL_TOPO_CPU_ARCH_X86 && vendor == NCCL_TOPO_CPU_VENDOR_AMD) && system->nodes[DEV].count <= 2)
     p2pLevel = PATH_SYS;
+  // VRAMShare fork: three or more GPUs on an AMD CPU: P2P up to the CPU's host bridge (PATH_PHB, one socket), not only
+  // under a common PCIe switch, which desktop and workstation boards do not have; whether the driver offers P2P for the
+  // pair is still checked below (NVML), so nothing changes where it does not. NVIDIA's rule sent every pair of three
+  // RTX 3090s with CUDA P2P (X570, the third card behind the chipset; the P2P guide's driver) through system RAM:
+  // 3.9 GB/s at 128 MiB and 1.3 at 32 KiB, against 6.3 and 3.4 over P2P (2026-12-15; the same as NCCL_P2P_LEVEL=SYS,
+  // which the P2P guide had readers set; an EPYC 7302 with three RTX 3090s at PHB in an outside report, as fast).
+  // NCCL_P2P_LEVEL still wins; NCCL_VRAMSHARE_AMD_P2P=0 restores NVIDIA's rule.
+  else if (arch == NCCL_TOPO_CPU_ARCH_X86 && vendor == NCCL_TOPO_CPU_VENDOR_AMD && ncclParamVramshareAmdP2p())
+    p2pLevel = PATH_PHB;
 
   // User override
   NCCLCHECK(ncclGetUserP2pLevel(&p2pLevel));
