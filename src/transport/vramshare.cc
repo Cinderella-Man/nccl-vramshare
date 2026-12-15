@@ -107,18 +107,23 @@ static bool vramshareSplitDefault();
 // The fork's settings are NCCL_VRAMSHARE_*. DRMShare was renamed VRAMShare in 2026-12: the names from before
 // (NCCL_DRMSHARE_*) are still read when the new one is not set, and the first one a process uses is said once.
 // NCCL_VRAMSHARE_SPLIT_BYTES unset reads as 4194304, the lanes' cut every guide sets, while the transport is on (by
-// itself or with =1) and direct mode is off (vramshareSplitDefault).
+// itself or with =1) on a host that is not write-only (vramshareSplitDefault); 0 reads as unset: one communicator, no
+// companion (what unset meant before release .7).
 const char* vramshareEnv(const char* name) {
   const char* v = ncclGetEnv(name);
-  if (v != nullptr || strncmp(name, "NCCL_VRAMSHARE_", 15) != 0) return v;
-  char old[128];
-  snprintf(old, sizeof old, "NCCL_DRMSHARE_%s", name + 15);
-  v = ncclGetEnv(old);
-  static std::atomic<bool> said{false};
-  if (v != nullptr && !said.exchange(true))
-    INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: %s is the name from before the rename, read as %s (DRMShare is now VRAMShare)",
-         old, name);
-  if (v == nullptr && strcmp(name, "NCCL_VRAMSHARE_SPLIT_BYTES") == 0 && vramshareSplitDefault()) return "4194304";
+  if (v == nullptr && strncmp(name, "NCCL_VRAMSHARE_", 15) == 0) {
+    char old[128];
+    snprintf(old, sizeof old, "NCCL_DRMSHARE_%s", name + 15);
+    v = ncclGetEnv(old);
+    static std::atomic<bool> said{false};
+    if (v != nullptr && !said.exchange(true))
+      INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: %s is the name from before the rename, read as %s (DRMShare is now VRAMShare)",
+           old, name);
+  }
+  if (strcmp(name, "NCCL_VRAMSHARE_SPLIT_BYTES") == 0) {
+    if (v != nullptr && strcmp(v, "0") == 0) return nullptr;
+    if (v == nullptr && vramshareSplitDefault()) return "4194304";
+  }
   return v;
 }
 
@@ -155,18 +160,20 @@ int64_t ncclParamVramshareTransport() {
         INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: on by itself: VRAMShare's nvidia-drm option is %s, lanes' cut %s "
              "(NCCL_VRAMSHARE_TRANSPORT=0 turns it off)",
              o == 2 ? "loaded (readable by root only, taken as on)" : "on",
-             ncclGetEnv("NCCL_VRAMSHARE_SPLIT_BYTES") || ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") ? "as set"
-             : vramshareSplitDefault() ? "4194304 (the default)" : "none: direct mode carries every call");
+             vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") == nullptr ? "none: one communicator"
+             : ncclGetEnv("NCCL_VRAMSHARE_SPLIT_BYTES") || ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") ? "as set"
+                                                                                                   : "4194304 (the default)");
     }
   }
   return r;
 }
-// The lanes' cut's default applies while the transport is on (by itself or with =1) and direct mode is off: without a
-// cut, one communicator takes NCCL's SHM before the transport (seen 2026-12-15: NCCL_VRAMSHARE_TRANSPORT=1 alone on an
-// AMD host went entirely through SHM, in release .6 too). Direct mode (NCCL_VRAMSHARE_DIRECT=1, or the default on a
-// write-only host) carries every protocol in one communicator and needs no companion (as measured on the Intel host).
+// The lanes' cut's default applies while the transport is on (by itself or with =1): without a cut, one communicator
+// takes NCCL's SHM before the transport (seen 2026-12-15: NCCL_VRAMSHARE_TRANSPORT=1 alone on an AMD host went entirely
+// through SHM, in release .6 too), and with NCCL_VRAMSHARE_DIRECT=1 the guides' setting is direct small calls with
+// the cut too. Not on a write-only host, where direct mode carries every lane of one communicator (as measured there).
+// NCCL_VRAMSHARE_SPLIT_BYTES=0: one communicator anyway.
 static bool vramshareSplitDefault() {
-  return ncclParamVramshareTransport() != 0 && vramshareDirectSetting() == 0;
+  return ncclParamVramshareTransport() != 0 && !vramshareWriteOnlyHost();
 }
 int vramshareTransportIsAuto() { return ncclParamVramshareTransport() != 0 && vramshareTransportWasAuto.load() != 0; }
 
