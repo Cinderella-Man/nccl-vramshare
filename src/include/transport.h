@@ -46,7 +46,9 @@ int vramshareOneMsgSetting();  // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG: bytes 
                                // all-reduce goes in one message (0: off)
 int vramshareOneMsg3Setting(); // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG3: the same for three ranks, in two messages
 bool ncclVramshareIsSmallLane(const struct ncclComm* comm);  // VRAMShare fork: the NCCL_VRAMSHARE_SPLIT_BYTES companion
-bool ncclVramshareCommDirect(const struct ncclComm* comm);   // VRAMShare fork: direct mode for this communicator
+bool ncclVramshareCommDirect(const struct ncclComm* comm);
+bool ncclVramshareCommAutoOff(struct ncclComm* comm);  // VRAMShare fork: on by itself, but every pair over CUDA P2P
+int vramshareTransportIsAuto();  // VRAMShare fork: the transport is on by itself (NCCL_VRAMSHARE_TRANSPORT unset or auto)   // VRAMShare fork: direct mode for this communicator
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations
@@ -92,6 +94,7 @@ struct ncclPeerInfo {
   bool cuMemHostSupport;
   uint32_t cftUnicastCliqueId;
   int vramshare;  // VRAMShare fork: this rank runs the VRAMShare transport (NCCL_VRAMSHARE_TRANSPORT=1)
+  int vramshareAuto;  // VRAMShare fork: ... on by itself (unset or auto, VRAMShare's option loaded): ncclVramshareCommAutoOff
   int64_t vramshareBuffSize;  // VRAMShare fork: the Simple buffer this rank wants for the large lane (0: NCCL's)
   int vramshareOverP2p;  // VRAMShare fork: NCCL_VRAMSHARE_OVER_P2P on this rank (-1 auto, 0, 1)
   int vramshareDirect;   // VRAMShare fork: NCCL_VRAMSHARE_DIRECT on this rank (both ends of a connection must have it)

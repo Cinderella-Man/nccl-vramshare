@@ -38,6 +38,7 @@
 #include "utils.h"
 #include <mutex>
 #include <array>  // VRAMShare fork (vramshareAutoCut)
+#include <algorithm>  // VRAMShare fork (std::remove_if, ncclVramshareFinish)
 #include "ce_coll.h"
 #include "nvtx.h"
 #include "os.h"
@@ -934,6 +935,7 @@ static ncclResult_t fillInfo(struct ncclComm* comm, struct ncclPeerInfo* info, u
 #endif
   info->busId = comm->busId;
   info->vramshare = ncclParamVramshareTransport() ? 1 : 0;  // VRAMShare fork: who may take part in the pair check
+  info->vramshareAuto = vramshareTransportIsAuto();  // VRAMShare fork: on by itself (ncclVramshareCommAutoOff)
   info->vramshareOverP2p = vramshareOverP2pSetting();  // VRAMShare fork: both ends of a pair must agree (transport.cc)
   info->vramshareDirect = info->vramshare && vramshareDirectSetting() ? 1 : 0;  // VRAMShare fork: both ends must agree
   info->vramshareOneMsg = vramshareOneMsgSetting();  // VRAMShare fork: every rank must agree (initTransportsRank)
@@ -1058,7 +1060,7 @@ ncclResult_t ncclComputeBuffSizes(struct ncclComm* comm) {
   // Both ends of every connection must use the same size (a rank with 4 MiB next to one with 16 MiB overruns the shared
   // buffers: an illegal memory access), so the size changes only when every rank asks for the same one (all-gathered
   // peer info, ncclPeerInfo::vramshareBuffSize); otherwise every rank keeps NCCL's.
-  if (envs[NCCL_PROTO_SIMPLE] == -2 && comm->peerInfo) {
+  if (envs[NCCL_PROTO_SIMPLE] == -2 && comm->peerInfo && !ncclVramshareCommAutoOff(comm)) {
     // the small lane's companion keeps NCCL's size, unless it shares its parent's resources (splitShare: the same proxy)
     bool small = comm->config.commName && strcmp(comm->config.commName, "vramshare-small") == 0 &&
                  !(comm->sharedRes && comm->sharedRes->owner != comm);
@@ -1926,8 +1928,11 @@ static ncclResult_t initTransportsRank(struct ncclComm* comm, struct ncclComm* p
   NCCLCHECKGOTO(ncclCalloc(&comm->gproxyConn, comm->nRanks), ret, fail);
   // VRAMShare fork: the pair check for GPUs driven by other processes (collective; proxy calls work from here on)
   NCCLCHECKGOTO(ncclVramshareInitPairs(comm), ret, fail);
-  // VRAMShare fork: the two lanes' transports before any connection (the rings connect below without runtime connect)
-  if (vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") != NULL) {
+  // VRAMShare fork: the two lanes' transports before any connection (the rings connect below without runtime connect);
+  // none where the transport, on by itself, leaves an all-CUDA-P2P communicator to NCCL (ncclVramshareCommAutoOff)
+  if (ncclVramshareCommAutoOff(comm)) {
+    // NCCL's own transports in NCCL's order
+  } else if (vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") != NULL) {
     comm->vramshareTransportMask = vramshareLaneMask(comm, NULL);
   } else {
     // direct mode on every rank (NCCL_VRAMSHARE_DIRECT=1): VRAMShare carries every protocol, so no companion is needed;
@@ -3234,6 +3239,11 @@ ncclResult_t ncclVramshareFinish() {
   comms.swap(vramsharePending);
   const char* s = vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES");
   if (s == NULL) return ncclSuccess;
+  // no companion for a communicator the transport, on by itself, leaves to NCCL (every rank decides alike)
+  comms.erase(std::remove_if(comms.begin(), comms.end(),
+                             [](ncclComm_t c) { return c->initState == ncclSuccess && ncclVramshareCommAutoOff(c); }),
+              comms.end());
+  if (comms.empty()) return ncclSuccess;
   bool autoCut = strcmp(s, "auto") == 0;  // vramshareAutoCut below; 4 MiB until it has timed the lanes
   size_t split = autoCut ? ((size_t)4 << 20) : strtoull(s, NULL, 0);
   for (ncclComm_t c : comms) {

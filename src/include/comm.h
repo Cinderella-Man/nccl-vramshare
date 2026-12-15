@@ -910,6 +910,7 @@ struct ncclComm {
   // VRAMShare fork (NCCL_VRAMSHARE_SPLIT_BYTES): the transports this communicator may use (one bit per TRANSPORT_*,
   // 0 = all), and the companion communicator that takes the all-reduces smaller than vramshareSplitBytes.
   int vramshareTransportMask;
+  int vramshareAutoOff;  // VRAMShare fork: 0 not decided yet, 1 VRAMShare as set, 2 left to NCCL (ncclVramshareCommAutoOff)
   struct ncclComm* vramshareSmall;
   size_t vramshareSplitBytes;
   // VRAMShare fork: per peer rank, 1 where the pair check passed between this rank's GPU and that rank's, driven by

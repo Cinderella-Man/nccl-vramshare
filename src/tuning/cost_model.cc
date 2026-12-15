@@ -141,7 +141,7 @@ static double vramshareLl128Setting(const char* name, double def) {
 // The test LL128 and the channel count share: every rank sm_86, one node, a PCIe path, every pair over CUDA P2P
 // (NCCL_P2P_DISABLE and NCCL_P2P_LEVEL respected), VRAMShare's own transport off. NULL when it holds, else why not.
 static const char* vramshareP2pPcieWhyNot(struct ncclComm* comm) {
-  if (ncclParamVramshareTransport()) return "VRAMShare's transport is on";
+  if (ncclParamVramshareTransport() && !ncclVramshareCommAutoOff(comm)) return "VRAMShare's transport is on";
   if (comm->nNodes != 1) return "more than one node";
   if (!(comm->minCompCap == 86 && comm->maxCompCap == 86)) return "not every GPU is sm_86";
   if (comm->graphs[NCCL_ALGO_RING].typeIntra <= PATH_NVB) return "an NVLink path (NVIDIA's rule applies)";

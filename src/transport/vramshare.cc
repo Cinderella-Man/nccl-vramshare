@@ -135,7 +135,9 @@ static int vramshareOptionOn() {
 
 // NCCL_VRAMSHARE_TRANSPORT (or the old NCCL_DRMSHARE_TRANSPORT): 1 on, 0 off. Unset or auto: on when VRAMShare's
 // nvidia-drm option is loaded and on, off otherwise. Loading that option is the opt-in: the library alone (a faster NCCL
-// over CUDA P2P, or a machine without VRAMShare) changes nothing. Returns 1 (on) or 0.
+// over CUDA P2P, or a machine without VRAMShare) changes nothing. Returns 1 (on) or 0. On by itself, the transport
+// still stays out of communicators whose every pair goes over CUDA P2P (ncclVramshareCommAutoOff).
+static std::atomic<int> vramshareTransportWasAuto{0};
 int64_t ncclParamVramshareTransport() {
   static std::atomic<int64_t> v{-1};
   int64_t r = v.load();
@@ -148,6 +150,7 @@ int64_t ncclParamVramshareTransport() {
     } else {
       int o = vramshareOptionOn();
       r = o ? 1 : 0;
+      vramshareTransportWasAuto.store(o ? 1 : 0);
       if (v.exchange(r) < 0 && o)
         INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: on by itself: VRAMShare's nvidia-drm option is %s, lanes' cut %s "
              "(NCCL_VRAMSHARE_TRANSPORT=0 turns it off)",
@@ -164,6 +167,40 @@ int64_t ncclParamVramshareTransport() {
 // write-only host) carries every protocol in one communicator and needs no companion (as measured on the Intel host).
 static bool vramshareSplitDefault() {
   return ncclParamVramshareTransport() != 0 && vramshareDirectSetting() == 0;
+}
+int vramshareTransportIsAuto() { return ncclParamVramshareTransport() != 0 && vramshareTransportWasAuto.load() != 0; }
+
+// On by itself, the transport takes only what NCCL would send through host memory: a communicator whose every pair of
+// ranks is on one host and goes over CUDA P2P is left to NCCL's own routes, exactly as with the transport off (no pair
+// check, no companion, NCCL's buffers, LL128 and channels over P2P as the fork gives them). Measured 2026-12-15 on two
+// RTX 3090s on CPU lanes with CUDA P2P (the P2P guide's 620 build, VRAMShare's option on, 250 W): the transport on cost
+// 3-10 % from 2 MiB (VRAMShare's read mode first, NCCL_VRAMSHARE_OVER_P2P's default) and up to 45 % at 32-128 KiB (the
+// companion without LL128) against P2P alone; with the third card behind the chipset, where NCCL goes through host
+// memory, it gave 6.1 against 3.9 GB/s. The test is NCCL's own (ncclTopoCheckP2p: the topology, NCCL_P2P_LEVEL,
+// NCCL_P2P_DISABLE and the driver's P2P status through NVML), the one the LL128 rule uses, so every rank gets the same
+// answer; a rank that set NCCL_VRAMSHARE_TRANSPORT=1 (ncclPeerInfo::vramshareAuto 0) keeps the transport in for all.
+bool ncclVramshareCommAutoOff(struct ncclComm* comm) {
+  if (comm == nullptr || comm->peerInfo == nullptr) return false;
+  if (comm->vramshareAutoOff) return comm->vramshareAutoOff == 2;
+  if (ncclParamVramshareTransport() == 0 || comm->topo == nullptr) return false;  // off, or before the topology
+  const char* why = nullptr;
+  const int n = comm->nRanks;
+  for (int r = 0; r < n && why == nullptr; r++) {
+    if (comm->peerInfo[r].vramshare && !comm->peerInfo[r].vramshareAuto) why = "NCCL_VRAMSHARE_TRANSPORT=1 on a rank";
+    else if (comm->peerInfo[r].hostHash != comm->peerInfo[0].hostHash) why = "more than one host";
+  }
+  for (int a = 0; a < n && why == nullptr; a++) {
+    for (int b = a + 1; b < n && why == nullptr; b++) {
+      int p2p = 0;
+      if (ncclTopoCheckP2p(comm, comm->topo, a, b, &p2p, nullptr, nullptr, nullptr, nullptr) != ncclSuccess || !p2p)
+        why = "a pair does not go over CUDA P2P";
+    }
+  }
+  comm->vramshareAutoOff = why ? 1 : 2;
+  if (why == nullptr && comm->rank == 0)
+    INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: on by itself, but every pair of this communicator goes over CUDA P2P: NCCL's "
+         "own routes here (NCCL_VRAMSHARE_TRANSPORT=1 puts VRAMShare in)");
+  return why == nullptr;
 }
 
 // ------------------------------------------------------------ write-only hosts: Intel client CPUs
@@ -302,6 +339,7 @@ bool ncclVramshareIsSmallLane(const struct ncclComm* comm) {
 // carry. Both ends of a VRAMShare connection are on one host, so they decide alike.
 bool ncclVramshareCommDirect(const struct ncclComm* comm) {
   if (!vramshareDirectSetting() || comm == nullptr || comm->peerInfo == nullptr) return false;
+  if (ncclVramshareCommAutoOff(const_cast<struct ncclComm*>(comm))) return false;
   for (int r = 0; r < comm->nRanks; r++)
     if (!comm->peerInfo[r].vramshareDirect) return false;
   if (vramshareEnv("NCCL_VRAMSHARE_SPLIT_BYTES") != NULL && !vramshareWriteOnlyHost()) return ncclVramshareIsSmallLane(comm);
@@ -2312,7 +2350,7 @@ static int vramshareMachineMode(struct ncclComm* comm, const std::vector<int>& r
 // here (in one process it names CUDA devices).
 static const int VRAMSHARE_TAG = 0x5d3a0100;
 ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm) {
-  if (ncclParamVramshareTransport() == 0) return ncclSuccess;
+  if (ncclParamVramshareTransport() == 0 || ncclVramshareCommAutoOff(comm)) return ncclSuccess;
   const int n = comm->nRanks, me = comm->rank;
   struct ncclPeerInfo* pi = comm->peerInfo;
   std::vector<int> peers;
@@ -2568,7 +2606,7 @@ static bool vramshareAutoPull(struct ncclComm* comm, struct ncclPeerInfo* myInfo
 static ncclResult_t vramshareCanConnect(int* ret, struct ncclComm* comm, struct ncclTopoGraph* graph,
                                    struct ncclPeerInfo* info1, struct ncclPeerInfo* info2) {
   *ret = 0;
-  if (ncclParamVramshareTransport() == 0) return ncclSuccess;
+  if (ncclParamVramshareTransport() == 0 || ncclVramshareCommAutoOff(comm)) return ncclSuccess;
   if (info1->hostHash != info2->hostHash || info1->busId == info2->busId) return ncclSuccess;  // one host, two GPUs
   if (vramshareSameProcess(info1, info2)) {
     if (info1->cudaDev == info2->cudaDev) return ncclSuccess;
@@ -2617,7 +2655,7 @@ const char* vramshareOverP2pName() {
   return s < 0 ? "auto" : s ? "1" : "0";
 }
 bool ncclVramshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2) {
-  if (ncclParamVramshareTransport() == 0) return false;
+  if (ncclParamVramshareTransport() == 0 || ncclVramshareCommAutoOff(comm)) return false;
   if (info1->hostHash != info2->hostHash || info1->busId == info2->busId) return false;
   int s = info1->vramshareOverP2p;
   if (info2->vramshareOverP2p != s) {
