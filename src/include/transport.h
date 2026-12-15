@@ -48,7 +48,8 @@ int vramshareOneMsg3Setting(); // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG3: the s
 bool ncclVramshareIsSmallLane(const struct ncclComm* comm);  // VRAMShare fork: the NCCL_VRAMSHARE_SPLIT_BYTES companion
 bool ncclVramshareCommDirect(const struct ncclComm* comm);
 bool ncclVramshareCommAutoOff(struct ncclComm* comm);  // VRAMShare fork: on by itself, but every pair over CUDA P2P
-int vramshareTransportIsAuto();  // VRAMShare fork: the transport is on by itself (NCCL_VRAMSHARE_TRANSPORT unset or auto)   // VRAMShare fork: direct mode for this communicator
+int vramshareTransportIsAuto();  // VRAMShare fork: the transport is on by itself (NCCL_VRAMSHARE_TRANSPORT unset or auto)
+bool ncclVramshareOnRootPort(const char* busId);  // VRAMShare fork: the card sits directly on a CPU root port (sysfs)   // VRAMShare fork: direct mode for this communicator
 
 extern struct ncclTransport* ncclTransports[];
 // Forward declarations

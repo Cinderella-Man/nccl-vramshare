@@ -3233,6 +3233,28 @@ static void vramshareAutoCut(std::vector<ncclComm_t>& comms, std::vector<ncclCom
   if (savedDev >= 0) cudaSetDevice(savedDev);
 }
 
+// VRAMShare fork: the cut's default (NCCL_VRAMSHARE_SPLIT_BYTES unset, the transport on) for one communicator with
+// direct mode on every rank: 16 MiB for three or more cards with one behind a chipset or PCIe switch, else `cut` (4
+// MiB). llama.cpp's tensor split, 2026-12-15: three RTX 3090s, one behind an X570's chipset, prompts 1,690-1,698
+// tokens/s with 16 MiB against 1,555-1,561 with 4 MiB (the prompt's sums, 5-10 MiB, direct instead of by copy engine;
+// on three ranks each step is a third, and a copy engine's start is 28-45 us), generation the same; an RTX 3090 behind
+// a B550's chipset + an RTX 3060, two ranks: 952-954 with 4 MiB against 928-930 with 16 MiB (the copy engines leave the
+// cards' cores to the program), generation the same. Two RTX 3090s on CPU root ports: 4 MiB (2026-12-02). Every rank
+// of one host reads the same sysfs and peer info; a communicator over several hosts keeps `cut`.
+static size_t vramshareBoardCut(ncclComm_t c, size_t cut) {
+  if (ncclGetEnv("NCCL_VRAMSHARE_SPLIT_BYTES") != NULL || ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") != NULL ||
+      !vramshareDirectSetting())
+    return cut;
+  if (c->nRanks < 3) return cut;
+  bool behind = false;
+  for (int r = 0; r < c->nRanks; r++) {
+    if (!c->peerInfo[r].vramshareDirect || c->peerInfo[r].hostHash != c->peerInfo[0].hostHash) return cut;
+    char bus[32];
+    if (int64ToBusId(c->peerInfo[r].busId, bus) == ncclSuccess && !ncclVramshareOnRootPort(bus)) behind = true;
+  }
+  return behind ? ((size_t)16 << 20) : cut;
+}
+
 ncclResult_t ncclVramshareFinish() {
   if (vramshareInternal || ncclGroupDepth != 0 || vramsharePending.empty()) return ncclSuccess;
   std::vector<ncclComm_t> comms;
@@ -3296,7 +3318,7 @@ ncclResult_t ncclVramshareFinish() {
            "rank)", withDrm, n);
     small[i]->vramshareTransportMask = vramshareLaneMask(small[i], NULL);  // also set at its init when named
     comms[i]->vramshareSmall = small[i];
-    comms[i]->vramshareSplitBytes = split;
+    comms[i]->vramshareSplitBytes = autoCut ? split : vramshareBoardCut(comms[i], split);
     // The network lane carries NCCL's Simple protocol only: LL and LL128 rely on flags written together with the data,
     // and a copy engine (the VRAMShare plugin's Vulkan copies) does not keep that order; llama.cpp's generation hung
     // on them (2026-11-26). Small collectives go through the companion, which keeps LL / LL128.
@@ -3315,8 +3337,8 @@ ncclResult_t ncclVramshareFinish() {
     vramshareInternal = 1;  // its own groups do not finish anything here
     vramshareAutoCut(comms, small);
     vramshareInternal = 0;
-    split = comms[0]->vramshareSplitBytes;
   }
+  split = comms[0]->vramshareSplitBytes;  // as timed (auto) or as the board gave it (vramshareBoardCut)
   INFO(NCCL_INIT, "NCCL_VRAMSHARE_SPLIT_BYTES=%zu: %zu communicator(s); calls below go through %s, from there through the "
        "large lane", split, comms.size(),
        comms.empty() || !ncclVramshareCommDirect(small[0]) ? "shared memory (or CUDA P2P)"
