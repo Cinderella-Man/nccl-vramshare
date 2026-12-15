@@ -13,7 +13,8 @@
  *     the fork's NCCL_VRAMSHARE_SPLIT_BYTES companion takes small collectives, and the network lane is Simple only.
  * No CUDA call in the proxy's progress loop (a CUDA call there can wait on a driver lock that the program's own thread
  * holds during a lazy module load, while NCCL's kernel waits for this proxy).
- * Enabled with NCCL_VRAMSHARE_TRANSPORT=1 (and NCCL_VRAMSHARE_SPLIT_BYTES for the companion).
+ * On by itself where VRAMShare's nvidia-drm option is loaded and on (NCCL_VRAMSHARE_TRANSPORT unset or auto; then the
+ * companion's cut defaults to the guides' 4 MiB), forced with NCCL_VRAMSHARE_TRANSPORT=1, off with =0.
  * One process per GPU works too (PyTorch DDP, vLLM, mpirun): a dma-buf crosses to the importing process through the
  * peer proxy's Unix socket (ncclProxyClientBatchQueryFdBlocking: SCM_RIGHTS, the fd number in the importer's process goes
  * into the connect info), head / tail / posted steps live in NCCL's shareable host memory (ncclShmAllocateShareableBuffer,
@@ -86,6 +87,7 @@ static void vramshareTimeSay(const char* fmt, ...) {
     vramshareFallbackNote(__VA_ARGS__);    \
   } while (0)
 #include <cctype>
+#include <cerrno>
 #include <algorithm>
 #include <climits>
 #include <cstdint>
@@ -99,8 +101,13 @@ static void vramshareTimeSay(const char* fmt, ...) {
 #include <utility>
 #include <vector>
 
+// NCCL_VRAMSHARE_SPLIT_BYTES unset: does the lanes' cut take its default (vramshareEnv)?
+static bool vramshareSplitDefault();
+
 // The fork's settings are NCCL_VRAMSHARE_*. DRMShare was renamed VRAMShare in 2026-12: the names from before
 // (NCCL_DRMSHARE_*) are still read when the new one is not set, and the first one a process uses is said once.
+// NCCL_VRAMSHARE_SPLIT_BYTES unset reads as 4194304, the lanes' cut every guide sets, while the transport is on (by
+// itself or with =1) and direct mode is off (vramshareSplitDefault).
 const char* vramshareEnv(const char* name) {
   const char* v = ncclGetEnv(name);
   if (v != nullptr || strncmp(name, "NCCL_VRAMSHARE_", 15) != 0) return v;
@@ -111,20 +118,52 @@ const char* vramshareEnv(const char* name) {
   if (v != nullptr && !said.exchange(true))
     INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: %s is the name from before the rename, read as %s (DRMShare is now VRAMShare)",
          old, name);
+  if (v == nullptr && strcmp(name, "NCCL_VRAMSHARE_SPLIT_BYTES") == 0 && vramshareSplitDefault()) return "4194304";
   return v;
 }
 
-// NCCL_VRAMSHARE_TRANSPORT (or the old NCCL_DRMSHARE_TRANSPORT): 1 turns the transport on.
+// VRAMShare's nvidia-drm option: 1 loaded and on, 2 loaded but readable by root only (modules built before the option
+// became readable by every user: it exists only in VRAMShare's nvidia-drm, so it counts as on; were it off, the pair
+// check's import fails and the pair goes through host memory), 0 not loaded or off.
+static int vramshareOptionOn() {
+  FILE* f = fopen("/sys/module/nvidia_drm/parameters/peer_vidmem_dmabuf", "r");
+  if (f == nullptr) return errno == EACCES ? 2 : 0;
+  int c = fgetc(f);
+  fclose(f);
+  return (c == 'Y' || c == 'y' || c == '1') ? 1 : 0;
+}
+
+// NCCL_VRAMSHARE_TRANSPORT (or the old NCCL_DRMSHARE_TRANSPORT): 1 on, 0 off. Unset or auto: on when VRAMShare's
+// nvidia-drm option is loaded and on, off otherwise. Loading that option is the opt-in: the library alone (a faster NCCL
+// over CUDA P2P, or a machine without VRAMShare) changes nothing. Returns 1 (on) or 0.
 int64_t ncclParamVramshareTransport() {
   static std::atomic<int64_t> v{-1};
   int64_t r = v.load();
   if (r < 0) {
     const char* e = vramshareEnv("NCCL_VRAMSHARE_TRANSPORT");
-    r = e ? strtoll(e, nullptr, 0) : 0;
-    if (r < 0) r = 0;
-    v.store(r);
+    if (e != nullptr && *e && strcmp(e, "auto") != 0) {
+      r = strtoll(e, nullptr, 0);
+      if (r < 0) r = 0;
+      v.store(r);
+    } else {
+      int o = vramshareOptionOn();
+      r = o ? 1 : 0;
+      if (v.exchange(r) < 0 && o)
+        INFO(NCCL_INIT | NCCL_ENV, "VRAMShare: on by itself: VRAMShare's nvidia-drm option is %s, lanes' cut %s "
+             "(NCCL_VRAMSHARE_TRANSPORT=0 turns it off)",
+             o == 2 ? "loaded (readable by root only, taken as on)" : "on",
+             ncclGetEnv("NCCL_VRAMSHARE_SPLIT_BYTES") || ncclGetEnv("NCCL_DRMSHARE_SPLIT_BYTES") ? "as set"
+             : vramshareSplitDefault() ? "4194304 (the default)" : "none: direct mode carries every call");
+    }
   }
   return r;
+}
+// The lanes' cut's default applies while the transport is on (by itself or with =1) and direct mode is off: without a
+// cut, one communicator takes NCCL's SHM before the transport (seen 2026-12-15: NCCL_VRAMSHARE_TRANSPORT=1 alone on an
+// AMD host went entirely through SHM, in release .6 too). Direct mode (NCCL_VRAMSHARE_DIRECT=1, or the default on a
+// write-only host) carries every protocol in one communicator and needs no companion (as measured on the Intel host).
+static bool vramshareSplitDefault() {
+  return ncclParamVramshareTransport() != 0 && vramshareDirectSetting() == 0;
 }
 
 // ------------------------------------------------------------ write-only hosts: Intel client CPUs
