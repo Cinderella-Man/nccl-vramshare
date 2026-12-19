@@ -34,6 +34,8 @@ extern struct ncclTransport collNetTransport;
 extern struct ncclTransport vramshareTransport;  // VRAMShare fork
 ncclResult_t ncclVramshareInitPairs(struct ncclComm* comm);  // VRAMShare fork: the pair check across processes (init)
 int64_t ncclParamVramshareTransport();
+void ncclVramshareStockSwitch();  // VRAMShare fork: NCCL_VRAMSHARE=0 gives every fork setting NVIDIA's value (vramshare.cc)
+int ncclVramshareStock();  // VRAMShare fork: 1 when NCCL_VRAMSHARE=0 is in force
 const char* vramshareEnv(const char* name);  // DRMShare fork: NCCL_VRAMSHARE_<x>, else the old NCCL_DRMSHARE_<x>                       // VRAMShare fork: NCCL_VRAMSHARE_TRANSPORT
 // VRAMShare fork (NCCL_VRAMSHARE_OVER_P2P): the large lane tries VRAMShare before CUDA P2P between these two GPUs
 bool ncclVramshareBeforeP2p(struct ncclComm* comm, struct ncclPeerInfo* info1, struct ncclPeerInfo* info2);
@@ -101,6 +103,7 @@ struct ncclPeerInfo {
   int vramshareDirect;   // VRAMShare fork: NCCL_VRAMSHARE_DIRECT on this rank (both ends of a connection must have it)
   int vramshareOneMsg;   // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG's limit on this rank (the ranks take the smallest)
   int vramshareOneMsg3;  // VRAMShare fork: NCCL_VRAMSHARE_ONE_MSG3's (three ranks), likewise
+  int vramshareStock;    // VRAMShare fork: NCCL_VRAMSHARE=0 on this rank (every rank must agree)
   uint32_t cftMulticastCliqueId;
 };
 
