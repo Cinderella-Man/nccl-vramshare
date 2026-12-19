@@ -255,6 +255,7 @@ ncclResult_t ncclVramshareInt8Try(struct ncclComm* comm, struct ncclInfo* info, 
   // (No test of the buffers' alignment here: it is each rank's own, and ranks that decided differently would hang; the
   // kernel handles any element-aligned buffer.)
   struct vsInt8Args a = s->args;
+  a.abortFlag = (const volatile unsigned*)comm->abortFlagDev;  // the kernel's waits give up on ncclCommAbort
   const long long nu = (long long)((info->count + 1023) / 1024);  // the last unit may be partial
   for (int r = 0; r <= a.n; r++) a.ownb[r] = nu * r / a.n;
   int dev = -1;

@@ -59,7 +59,8 @@ void* ncclVramshareOneShotVkImport(struct ncclComm* comm, struct ncclVramshareOn
 void ncclVramshareOneShotVkFree(struct ncclVramshareOneShotVk* vk);
 
 cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, int ty, int shape, char* mine,
-                                       char* peer, size_t region, int nBlocks, int nThreads, cudaStream_t stream);
+                                       char* peer, size_t region, const volatile unsigned* abortFlag, int nBlocks,
+                                       int nThreads, cudaStream_t stream);
 
 // NCCL runs one communicator's kernels in order even across user streams. The fork's own kernels launch on the caller's
 // stream right away, so they keep that order themselves: OrderBegin before such a launch (a launch on another stream

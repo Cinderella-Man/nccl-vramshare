@@ -84,7 +84,7 @@ template <> struct VsElt<2> {
 
 template <int TY, int SHAPE>
 __global__ void __launch_bounds__(512) vsOneShot(const char* in, char* out, size_t count, char* mine, char* peer,
-                                                 size_t region) {
+                                                 size_t region, const volatile unsigned* abortFlag) {
   typedef typename VsElt<TY>::T T;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   const size_t per = 16 / sizeof(T);  // elements in 16 bytes: slices start on 16-byte boundaries
@@ -95,7 +95,11 @@ __global__ void __launch_bounds__(512) vsOneShot(const char* in, char* out, size
   unsigned* myCount = reinterpret_cast<unsigned*>(mine + 256);
   volatile unsigned* peerFlags = reinterpret_cast<volatile unsigned*>(peer);
   __shared__ unsigned sEpoch;
-  if (tid == 0) sEpoch = myCount[b] + 1;
+  __shared__ int sAbort;
+  if (tid == 0) {
+    sEpoch = myCount[b] + 1;
+    sAbort = 0;
+  }
   __syncthreads();
   const unsigned epoch = sEpoch;
   const size_t off = 4096 + ((size_t)b * 2 + (epoch & 1)) * region;
@@ -117,12 +121,20 @@ __global__ void __launch_bounds__(512) vsOneShot(const char* in, char* out, size
   if (tid == 0) {
     __threadfence_system();
     peerFlags[b] = epoch;
+    int spins = 0;
     while ((int)(myFlags[b] - epoch) < 0) {
+      if (++spins < VS_SPINS_BEFORE_CHECK_ABORT) continue;
+      spins = 0;
+      if (*abortFlag) {  // the communicator is being aborted (the other rank may be gone): leave the wait
+        sAbort = 1;
+        break;
+      }
     }
     __threadfence_system();
-    myCount[b] = epoch;
+    if (!sAbort) myCount[b] = epoch;
   }
   __syncthreads();
+  if (sAbort) return;
   for (size_t i = tid; i < n16; i += nt) {
     uint4 a = reinterpret_cast<const uint4*>(src)[i];
     uint4 o = __ldcg(reinterpret_cast<const uint4*>(stageIn) + i);
@@ -140,14 +152,15 @@ __global__ void __launch_bounds__(512) vsOneShot(const char* in, char* out, size
 // ty: 0 f32, 1 bf16, 2 f16; shape: 0 push, 1 read. mine: this rank's buffer; peer: the other rank's, mapped here;
 // region: bytes per block and parity. Returns the launch's error.
 cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, int ty, int shape, char* mine,
-                                       char* peer, size_t region, int nBlocks, int nThreads, cudaStream_t stream) {
+                                       char* peer, size_t region, const volatile unsigned* abortFlag, int nBlocks,
+                                       int nThreads, cudaStream_t stream) {
   static const void* const fns[2][3] = {
     {(const void*)&vsOneShot<0, 0>, (const void*)&vsOneShot<1, 0>, (const void*)&vsOneShot<2, 0>},
     {(const void*)&vsOneShot<0, 1>, (const void*)&vsOneShot<1, 1>, (const void*)&vsOneShot<2, 1>}};
   const void* fn = fns[shape ? 1 : 0][ty];
   const char* inC = static_cast<const char*>(in);
   char* outC = static_cast<char*>(out);
-  void* args[] = {(void*)&inC, (void*)&outC, (void*)&count, (void*)&mine, (void*)&peer, (void*)&region};
+  void* args[] = {(void*)&inC, (void*)&outC, (void*)&count, (void*)&mine, (void*)&peer, (void*)&region, (void*)&abortFlag};
   return cudaLaunchKernel(fn, dim3(nBlocks), dim3(nThreads), args, 0, stream);
 }
 
@@ -182,6 +195,12 @@ __device__ __forceinline__ void vsSt128(void* a, uint64_t x, uint64_t y) {
 }
 __device__ __forceinline__ void vsLd128(const void* a, uint64_t& x, uint64_t& y) {
   asm volatile("ld.volatile.global.v2.u64 {%0,%1}, [%2];" : "=l"(x), "=l"(y) : "l"(a) : "memory");
+}
+// Every VS_SPINS_BEFORE_CHECK_ABORT spins of a warp's wait: NCCL's abort flag, the same answer on every lane (the
+// waits are warp-uniform). A rank that died leaves the others waiting for lines that never come.
+__device__ __forceinline__ bool vsAbort(const volatile unsigned* f, int& spins) {
+  spins = 0;
+  return __any_sync(0xffffffffu, *f != 0);
 }
 // 8-byte words of the caller's buffers; AL: both 8-byte aligned, else four 2-byte pieces (every type is 2-byte aligned)
 template <bool AL> __device__ __forceinline__ uint64_t vsLdw(const char* p, size_t i) {
@@ -229,6 +248,8 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out
   if (t == 0) sEpoch = cnt[b] + 1;
   __syncthreads();
   const uint64_t e = sEpoch;
+  bool ab = false;  // the communicator is being aborted: no more waiting (warp-uniform)
+  int spins = 0;
   const size_t nl = (nw + 14) / 15, per = (nl + nb - 1) / nb;
   const size_t L0 = min(nl, (size_t)b * per), L1 = min(nl, L0 + per);
   const size_t k0 = j < 7 ? 2 * j : 14;  // lane j of a line carries data words 2j, 2j+1, or word 14 and the flag
@@ -256,8 +277,9 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N(const char* in, char* out
         const char* src = a.src[q] + base + (L - L0) * 128 + j * 16;
         uint64_t x = 0, y = e;
         if (ok) vsLd128(src, x, y);
-        while (__any_sync(0xffffffffu, j == 7 && y != e)) {
+        while (!ab && __any_sync(0xffffffffu, j == 7 && y != e)) {
           if (ok) vsLd128(src, x, y);
+          if (++spins == VS_SPINS_BEFORE_CHECK_ABORT) ab = vsAbort(a.abortFlag, spins);
         }
         wa[q] = x;
         wc[q] = y;
@@ -283,6 +305,8 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
   if (t == 0) sEpoch = cnt[b] + 1;
   __syncthreads();
   const uint64_t e = sEpoch;
+  bool ab = false;  // the communicator is being aborted: no more waiting (warp-uniform)
+  int spins = 0;
   const size_t nl = (nw + 14) / 15, C = (nl + nr - 1) / nr, per = (C + nb - 1) / nb;
   const size_t k0 = j < 7 ? 2 * j : 14;
   const size_t base0 = (size_t)((b * 2 + (int)(e & 1)) * 2) * a.stride, base1 = base0 + a.stride;
@@ -319,8 +343,9 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
         const char* src = a.src[q] + base0 + (L - A0) * 128 + j * 16;
         uint64_t x = 0, y = e;
         if (ok) vsLd128(src, x, y);
-        while (__any_sync(0xffffffffu, j == 7 && y != e)) {
+        while (!ab && __any_sync(0xffffffffu, j == 7 && y != e)) {
           if (ok) vsLd128(src, x, y);
+          if (++spins == VS_SPINS_BEFORE_CHECK_ABORT) ab = vsAbort(a.abortFlag, spins);
         }
         wa[q] = x;
         wc[q] = y;
@@ -345,8 +370,9 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
       const char* src = a.src[q] + base1 + (L - A0) * 128 + j * 16;
       uint64_t x = 0, y = e;
       if (ok) vsLd128(src, x, y);
-      while (__any_sync(0xffffffffu, j == 7 && y != e)) {
+      while (!ab && __any_sync(0xffffffffu, j == 7 && y != e)) {
         if (ok) vsLd128(src, x, y);
+        if (++spins == VS_SPINS_BEFORE_CHECK_ABORT) ab = vsAbort(a.abortFlag, spins);
       }
       if (ok) {
         if (i0 < nw) vsStw<AL>(out, i0, x);

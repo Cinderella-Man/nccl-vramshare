@@ -57,6 +57,19 @@ static long vsOneShotSetting(const char* name, long def) {
   return e && *e ? strtol(e, nullptr, 0) : def;
 }
 
+// NCCL_ALGO or NCCL_PROTO set: the user forces NCCL's choice, the usual first step when sums look wrong, and the fork's
+// one-shots are none of NCCL's algorithms: they stay off, unless NCCL_VRAMSHARE_ONESHOT is set as well (they ran on
+// under either setting). Every rank has the same environment, so all decide alike.
+static const char* vsForcedChoice() {
+  const char* one = getenv("NCCL_VRAMSHARE_ONESHOT");
+  if (one && *one) return nullptr;
+  const char* algo = getenv("NCCL_ALGO");
+  if (algo && *algo) return "NCCL_ALGO is set (NCCL_VRAMSHARE_ONESHOT=1 keeps the fork's one-shots)";
+  const char* proto = getenv("NCCL_PROTO");
+  if (proto && *proto) return "NCCL_PROTO is set (NCCL_VRAMSHARE_ONESHOT=1 keeps the fork's one-shots)";
+  return nullptr;
+}
+
 struct vsOneShotExchange {
   ncclIpcDesc desc;
   void* ptr;
@@ -102,6 +115,7 @@ static ncclResult_t vsOneShotSetupN(struct ncclComm* comm) {
   const long setting = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOTN", 1);
   const char* off = nullptr;
   if (vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT", 1) == 0 || setting == 0) off = "turned off";
+  else if (vsForcedChoice()) off = vsForcedChoice();
   else if (n > (setting >= 2 ? VS_ONESHOT_MAXRANKS : 3))
     off = setting >= 2 ? "more than 8 ranks" : "more than three ranks (measured on three; NCCL_VRAMSHARE_ONESHOTN=2 allows up to 8)";
   else if (vsOneShotSetting("NCCL_P2P_USE_CUDA_MEMCPY", 0) != 0) off = "NCCL_P2P_USE_CUDA_MEMCPY is set";
@@ -337,7 +351,9 @@ ncclResult_t ncclVramshareOneShotSetup(struct ncclComm* comm) {
   memset(ex, 0, sizeof(ex));
   struct vsOneShotExchange* me = ex + comm->rank;
   me->fd = -1;
-  const bool allowed = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT", 1) != 0;
+  const char* forced = vsForcedChoice();
+  const bool allowed = vsOneShotSetting("NCCL_VRAMSHARE_ONESHOT", 1) != 0 && forced == nullptr;
+  if (forced && comm->rank == 0) INFO(NCCL_INIT, "VRAMShare fork: two-rank one-shot all-reduce not used: %s", forced);
   const bool p2p = allowed && vsOneShotSetting("NCCL_P2P_USE_CUDA_MEMCPY", 0) == 0 && ncclVramshareP2pPcieOk(comm);
   // VRAMShare's direct lane: only where CUDA P2P does not carry the pair (the kind above stays as released). Off by
   // default on a write-only host (an Intel client CPU, vramshareWriteOnlyHost): on a Core i9-10900KF with an RTX 3060
@@ -560,6 +576,7 @@ ncclResult_t ncclVramshareOneShotTry(struct ncclComm* comm, struct ncclInfo* inf
     if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
     int capturing = 0;
     NCCLCHECK(ncclVramshareOrderBegin(comm, info->stream, &capturing));
+    os->nargs.abortFlag = (const volatile unsigned*)comm->abortFlagDev;  // the waits give up on ncclCommAbort
     cudaError_t err = ncclVramshareOneShotNLaunch(info->recvbuff, info->sendbuff, info->count, ty, shape, &os->nargs, nb,
                                                   os->nThreads, info->stream);
     if (err == cudaSuccess) NCCLCHECK(ncclVramshareOrderEnd(comm, info->stream, capturing));
@@ -580,7 +597,8 @@ ncclResult_t ncclVramshareOneShotTry(struct ncclComm* comm, struct ncclInfo* inf
   int capturing = 0;
   NCCLCHECK(ncclVramshareOrderBegin(comm, info->stream, &capturing));
   cudaError_t err = ncclVramshareOneShotLaunch(info->recvbuff, info->sendbuff, info->count, ty, shape, os->mine,
-                                               os->peer, os->region, nb, os->nThreads, info->stream);
+                                               os->peer, os->region, (const volatile unsigned*)comm->abortFlagDev, nb,
+                                               os->nThreads, info->stream);
   if (err == cudaSuccess) NCCLCHECK(ncclVramshareOrderEnd(comm, info->stream, capturing));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));
   if (err != cudaSuccess) {
