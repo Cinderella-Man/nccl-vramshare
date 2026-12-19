@@ -13,8 +13,12 @@ struct ncclComm;
 struct ncclInfo;
 
 #define VSI8_MAXRANKS 8
+#ifndef VS_SPINS_BEFORE_CHECK_ABORT
+#define VS_SPINS_BEFORE_CHECK_ABORT 10000  // as in vramshare_oneshot_args.h
+#endif
 struct vsInt8Args {
   char* buf[VSI8_MAXRANKS];
+  const volatile unsigned* abortFlag;  // NCCL's (comm->abortFlagDev): the waits give up once ncclCommAbort sets it
   int me, n;
   size_t cap;
   long long ownb[VSI8_MAXRANKS + 1];

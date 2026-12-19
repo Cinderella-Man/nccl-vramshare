@@ -3673,7 +3673,8 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
 
     // VRAMShare fork: a large Sum all-reduce with NCCL_VRAMSHARE_INT8=1 launches the compressed kernel right here
     // (misc/vramshare_int8.cc), as a one-rank call does below.
-    if (comm->vramshareInt8 != nullptr && !hasLaunchCompletionEvent && opDev.op == ncclDevSum) {
+    // Neither when the call's config selects NCCL's algorithms (algMask): the fork's kernels are none of them.
+    if (comm->vramshareInt8 != nullptr && !hasLaunchCompletionEvent && opDev.op == ncclDevSum && algMask == 0) {
       int done = 0;
       NCCLCHECK(ncclVramshareInt8Try(comm, info, &done));
       if (done) return ncclSuccess;
@@ -3681,7 +3682,7 @@ static ncclResult_t taskAppend(struct ncclComm* comm, struct ncclInfo* info) {
     // VRAMShare fork: a Sum all-reduce in a one-shot range (the LL128 one-shot for two or more ranks, the two-rank
     // one-shot) launches its own kernel right here (misc/vramshare_oneshot.cc), as a one-rank call does below.
     if ((comm->vramshareOneShot != nullptr || comm->vramshareOneShotN != nullptr) && !hasLaunchCompletionEvent &&
-        opDev.op == ncclDevSum) {
+        opDev.op == ncclDevSum && algMask == 0) {
       int done = 0;
       NCCLCHECK(ncclVramshareOneShotTry(comm, info, &done));
       if (done) return ncclSuccess;

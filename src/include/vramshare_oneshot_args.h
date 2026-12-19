@@ -7,6 +7,11 @@
 #include <stddef.h>
 
 #define VS_ONESHOT_MAXRANKS 8
+// A waiting kernel reads NCCL's abort flag every this many spins, as NCCL's own kernels do (primitives.h): a rank
+// that died leaves the others' waits, and ncclCommAbort returns.
+#ifndef VS_SPINS_BEFORE_CHECK_ABORT
+#define VS_SPINS_BEFORE_CHECK_ABORT 10000
+#endif
 
 // Where block b, parity p, step s of a call writes for rank q: dst[q] + ((b * 2 + p) * 2 + s) * stride, and where it
 // reads what rank q sent: src[q] + the same; a region holds `region` bytes. CUDA P2P: one buffer per rank, slots by
@@ -15,6 +20,7 @@ struct VsOneShotNArgs {
   char* dst[VS_ONESHOT_MAXRANKS];   // on another card (mapped here): this rank's slot for rank q
   char* src[VS_ONESHOT_MAXRANKS];   // on this card: rank q's slot
   unsigned long long* cnt;          // on this card: per-block call counters
+  const volatile unsigned* abortFlag;  // NCCL's (comm->abortFlagDev), set by ncclCommAbort
   size_t region, stride;
   int rank, nRanks;
 };

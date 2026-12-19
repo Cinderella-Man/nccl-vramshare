@@ -449,8 +449,8 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   });
   // reduce
   if ((int)threadIdx.x < n && (int)threadIdx.x != me)
-    while (vsLdAcquire(ctl + VSI8_RS + threadIdx.x) < e) {
-    }
+    for (int spins = 0; vsLdAcquire(ctl + VSI8_RS + threadIdx.x) < e;)
+      if (++spins == VS_SPINS_BEFORE_CHECK_ABORT && (spins = 0, *a.abortFlag)) break;  // ncclCommAbort: leave
   __syncthreads();
   span((a.skip & 2) ? 0 : mn, j0, j1, js);
   for (long long j = j0; j < j1; j += js) {
@@ -493,8 +493,8 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
   });
   // gather
   if ((int)threadIdx.x < n && (int)threadIdx.x != me)
-    while (vsLdAcquire(ctl + VSI8_AG + threadIdx.x) < e) {
-    }
+    for (int spins = 0; vsLdAcquire(ctl + VSI8_AG + threadIdx.x) < e;)
+      if (++spins == VS_SPINS_BEFORE_CHECK_ABORT && (spins = 0, *a.abortFlag)) break;  // ncclCommAbort: leave
   __syncthreads();
   span((a.skip & 4) ? 0 : nu - mn, j0, j1, js);
   for (long long j = j0; j < j1; j += js) {
