@@ -94,6 +94,7 @@ static void vramshareTimeSay(const char* fmt, ...) {
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 #include <map>
 #include <mutex>
 #include <set>
@@ -127,6 +128,43 @@ const char* vramshareEnv(const char* name) {
   }
   return v;
 }
+
+// NCCL_VRAMSHARE=0: NVIDIA's NCCL at run time. ncclVramshareStockSwitch runs once, from NCCL's environment set-up
+// (init.cc, envInitOnceFunc), before any setting is read: each fork setting that changes what NCCL does by default gets
+// the value that gives NVIDIA's behaviour, unless it is already set under its name or its old NCCL_DRMSHARE_ name, so a
+// setting written beside NCCL_VRAMSHARE=0 still wins. The values (every reader checked, 2026-12-19): the transport off
+// (and with it the lanes' cut, the large lane's buffer, direct mode), the one-message all-reduces, the small kernel,
+// the tuning cache, the fast order, the head cache, the AMD and read P2P rules, NVML's current link speed, LL128 over
+// PCIe, the 8 channels, the thread counts, Simple in one message, and both one-shots. INT8 and the test hooks are off
+// unless set. What it cannot change is the library itself: the same build (it still needs libvulkan.so.1), one more
+// exchange at init, and kernels compiled with the fork's branches (not taken). Every rank must set it alike (init.cc
+// checks). It reads getenv directly: ncclGetEnv would re-enter the set-up it runs in.
+static const struct { const char* name; const char* stock; } vramshareStockValues[] = {
+  {"NCCL_VRAMSHARE_TRANSPORT", "0"},         {"NCCL_VRAMSHARE_SPLIT_BYTES", "0"},
+  {"NCCL_VRAMSHARE_BUFFSIZE", "0"},          {"NCCL_VRAMSHARE_DIRECT", "0"},
+  {"NCCL_VRAMSHARE_ONE_MSG", "0"},           {"NCCL_VRAMSHARE_ONE_MSG3", "0"},
+  {"NCCL_VRAMSHARE_SMALL_KERNEL", "0"},      {"NCCL_VRAMSHARE_ONE_MSG_CHANNELS", "0"},
+  {"NCCL_VRAMSHARE_TUNING_CACHE", "0"},      {"NCCL_VRAMSHARE_FAST_ORDER", "0"},
+  {"NCCL_VRAMSHARE_HEAD_CACHE", "0"},        {"NCCL_VRAMSHARE_AMD_P2P", "0"},
+  {"NCCL_VRAMSHARE_P2P_READ", "0"},          {"NCCL_VRAMSHARE_CURRENT_LINK_SPEED", "1"},
+  {"NCCL_VRAMSHARE_LL128", "0"},             {"NCCL_VRAMSHARE_P2P_CHANNELS", "0"},
+  {"NCCL_VRAMSHARE_P2P_THREADS", "0"},       {"NCCL_VRAMSHARE_ONE_MSG_BIG", "0"},
+  {"NCCL_VRAMSHARE_ONESHOT", "0"},           {"NCCL_VRAMSHARE_ONESHOTN", "0"},
+  {"NCCL_VRAMSHARE_INT8", "0"},
+};
+static std::atomic<int> vramshareStockOn{0};
+void ncclVramshareStockSwitch() {
+  const char* e = getenv("NCCL_VRAMSHARE");
+  if (e == nullptr || !(strcmp(e, "0") == 0 || strcasecmp(e, "off") == 0 || strcasecmp(e, "stock") == 0)) return;
+  for (const auto& sv : vramshareStockValues) {
+    char old[128];
+    snprintf(old, sizeof old, "NCCL_DRMSHARE_%s", sv.name + 15);
+    if (getenv(sv.name) != nullptr || getenv(old) != nullptr) continue;
+    setenv(sv.name, sv.stock, 0);
+  }
+  vramshareStockOn.store(1);
+}
+int ncclVramshareStock() { return vramshareStockOn.load(); }
 
 // VRAMShare's nvidia-drm option: 1 loaded and on, 2 loaded but readable by root only (modules built before the option
 // became readable by every user: it exists only in VRAMShare's nvidia-drm, so it counts as on; were it off, the pair
