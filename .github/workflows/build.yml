@@ -1,0 +1,38 @@
+name: build
+
+# The library built as the release archives build it, with no GPU: make src.build in NVIDIA's CUDA 12.9 and 13.5 devel
+# images (the archives' two), for sm_86 only to keep it quick; then it must export NCCL's API and carry VRAMShare's
+# transport. On every push to a release branch and every pull request; the images are pinned, so nothing changes
+# between pushes. The script: .github/ci/build-check.sh. GPU tests run on real cards, not here.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ['*-vramshare']
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nccl:
+    name: nccl (CUDA ${{ matrix.cuda }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cuda: '12.9'
+            image: nvidia/cuda:12.9.1-devel-ubuntu22.04@sha256:bd4e2680a261c212f1e2fea241606f71497dc67a417f73175d794ec8212b5ba8
+          - cuda: '13.5'
+            image: nvidia/cuda:13.5.0-devel-ubuntu22.04@sha256:b44fc069ef34cf454cdeabadf6a4e8b1d093b973b7d08ac2768bbc99fba2f013
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash .github/ci/build-check.sh
