@@ -321,6 +321,21 @@ ncclResult_t ncclVramshareOrderBegin(struct ncclComm* comm, cudaStream_t s, int*
   return ncclSuccess;
 }
 
+// Waits for this communicator's own fork kernels. They run on the callers' streams, chained through the order event
+// (every launch waits for the one before and records the event after it), so the event covers them all. Not the whole
+// card: another communicator's kernel may still wait for a peer that is gone (PyTorch aborts its process groups one at
+// a time), and a device-wide wait then never returns. Replays of captured calls are not tracked by the event: after a
+// capture, the whole card when `device` is set (before freeing buffers), else nothing.
+ncclResult_t ncclVramshareWaitOwn(struct ncclComm* comm, int device) {
+  if (comm->vramshareOrderEvent == nullptr) return ncclSuccess;  // fewer than two ranks: the fork launches nothing
+  if (comm->vramshareOrderGraphs) {
+    if (device) CUDACHECK(cudaDeviceSynchronize());
+    return ncclSuccess;
+  }
+  CUDACHECK(cudaEventSynchronize(comm->vramshareOrderEvent));
+  return ncclSuccess;
+}
+
 ncclResult_t ncclVramshareOrderEnd(struct ncclComm* comm, cudaStream_t s, int capturing) {
   if (comm->vramshareOrderEvent == nullptr) return ncclSuccess;
   if (capturing) {
@@ -508,8 +523,8 @@ static ncclResult_t vsOneShotFreeOne(struct ncclComm* comm, struct ncclVramshare
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
-  // The kernels run on the callers' streams, not NCCL's: wait for everything on this card before the buffers go.
-  CUDACHECK(cudaDeviceSynchronize());
+  // The kernels run on the callers' streams, not NCCL's: wait for them before the buffers go.
+  NCCLCHECK(ncclVramshareWaitOwn(comm, 1));
   if (os->nRanks >= 2 && os->kind == 2) {  // the LL128 one-shot on VRAMShare's direct lane: one buffer per pair
     for (int q = 0; q < os->nRanks; q++)
       if (os->vks[q]) ncclVramshareOneShotVkFree(os->vks[q]);
@@ -546,7 +561,7 @@ ncclResult_t ncclVramshareOneShotFree(struct ncclComm* comm) {
   comm->vramshareOneShotN = nullptr;
   NCCLCHECK(vsOneShotFreeOne(comm, on));
   NCCLCHECK(vsOneShotFreeOne(comm, os));
-  // The order event: the compressed all-reduce's free (after this) waits for the card itself and does not use it
+  // The order event, last: the compressed all-reduce's free (before this one, commFree) waits on it too
   if (comm->vramshareOrderEvent) {
     int dev = -1;
     CUDACHECK(cudaGetDevice(&dev));

@@ -214,7 +214,8 @@ ncclResult_t ncclVramshareInt8Free(struct ncclComm* comm) {
   int dev = -1;
   CUDACHECK(cudaGetDevice(&dev));
   if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(comm->cudaDev));
-  CUDACHECK(cudaDeviceSynchronize());  // the kernels run on the callers' streams
+  NCCLCHECK(ncclVramshareWaitOwn(comm, 1));  // the kernels run on the callers' streams (the order event; commFree
+                                             // frees this before the one-shots, which destroy the event)
   if (s->kind == 2) {
     ncclVramshareOneShotVkFree(s->vk);  // the other rank's mapping, then this rank's buffer
     if (dev != comm->cudaDev) CUDACHECK(cudaSetDevice(dev));

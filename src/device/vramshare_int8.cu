@@ -448,10 +448,13 @@ __global__ void __launch_bounds__(VSI8_NT) vsInt8AllReduce(const T* in, T* out, 
       if (o != me) vsStRelease(vsCtl(a.buf[o]) + VSI8_RS + me, e);
   });
   // reduce
+  bool left = false;
   if ((int)threadIdx.x < n && (int)threadIdx.x != me)
     for (int spins = 0; vsLdAcquire(ctl + VSI8_RS + threadIdx.x) < e;)
-      if (++spins == VS_SPINS_BEFORE_CHECK_ABORT && (spins = 0, *a.abortFlag)) break;  // ncclCommAbort: leave
-  __syncthreads();
+      if (++spins == VS_SPINS_BEFORE_CHECK_ABORT && (spins = 0, *a.abortFlag)) { left = true; break; }  // ncclCommAbort
+  // A wait given up: no sums of stale staging data written to the peers and released as ready (a late rank would take
+  // them). __syncthreads_or: the whole block leaves or none of it.
+  if (__syncthreads_or(left)) return;
   span((a.skip & 2) ? 0 : mn, j0, j1, js);
   for (long long j = j0; j < j1; j += js) {
     const long long u = mb + j;

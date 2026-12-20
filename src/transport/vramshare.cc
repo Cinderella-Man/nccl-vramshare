@@ -131,8 +131,8 @@ const char* vramshareEnv(const char* name) {
 
 // NCCL_VRAMSHARE=0: NVIDIA's NCCL at run time. ncclVramshareStockSwitch runs once, from NCCL's environment set-up
 // (init.cc, envInitOnceFunc), before any setting is read: each fork setting that changes what NCCL does by default gets
-// the value that gives NVIDIA's behaviour, unless it is already set under its name or its old NCCL_DRMSHARE_ name, so a
-// setting written beside NCCL_VRAMSHARE=0 still wins. The values (every reader checked, 2026-12-19): the transport off
+// the value that gives NVIDIA's behaviour, unless it is already set under its name or its old NCCL_DRMSHARE_ name (then
+// that value, under the new name), so a setting written beside NCCL_VRAMSHARE=0 still wins. The values (every reader checked, 2026-12-19): the transport off
 // (and with it the lanes' cut, the large lane's buffer, direct mode), the one-message all-reduces, the small kernel,
 // the tuning cache, the fast order, the head cache, the AMD and read P2P rules, NVML's current link speed, LL128 over
 // PCIe, the 8 channels, the thread counts, Simple in one message, and both one-shots. INT8 and the test hooks are off
@@ -159,8 +159,12 @@ void ncclVramshareStockSwitch() {
   for (const auto& sv : vramshareStockValues) {
     char old[128];
     snprintf(old, sizeof old, "NCCL_DRMSHARE_%s", sv.name + 15);
-    if (getenv(sv.name) != nullptr || getenv(old) != nullptr) continue;
-    setenv(sv.name, sv.stock, 0);
+    const char* nv = getenv(sv.name);
+    if (nv != nullptr && *nv) continue;  // set under its name: it wins (an empty value counts as unset, as its readers do)
+    // Set under its old name only: copied to the new one, since some readers look at the new name alone (the one-shots',
+    // P2P_READ); left as it was, such a reader saw neither name and took the fork's default, not NVIDIA's
+    const char* ov = getenv(old);
+    setenv(sv.name, ov != nullptr && *ov ? ov : sv.stock, 1);
   }
   vramshareStockOn.store(1);
 }

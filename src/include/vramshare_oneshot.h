@@ -68,6 +68,8 @@ cudaError_t ncclVramshareOneShotLaunch(void* out, const void* in, size_t count, 
 // external event nodes, so every replay waits for the last launch before it and records the event itself; once a call
 // was captured, every live launch waits.
 ncclResult_t ncclVramshareOrderBegin(struct ncclComm* comm, cudaStream_t s, int* capturing);
+// Waits for this communicator's fork kernels (the order event); after a graph capture the whole card if device is set.
+ncclResult_t ncclVramshareWaitOwn(struct ncclComm* comm, int device);
 ncclResult_t ncclVramshareOrderEnd(struct ncclComm* comm, cudaStream_t s, int capturing);
 
 // The LL128 one-shot (device/vramshare_oneshot.cu), shape 0 one step, 1 two steps (three or more ranks); count's bytes a
