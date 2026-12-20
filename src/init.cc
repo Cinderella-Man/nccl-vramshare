@@ -303,8 +303,10 @@ static ncclResult_t commFree(ncclComm_t comm) {
 
   NCCLCHECK(ncclCeFinalize(comm));
   NCCLCHECK(ncclRmaCeFinalize(comm));
-  NCCLCHECK(ncclVramshareOneShotFree(comm));  // VRAMShare fork: the two-rank one-shot all-reduce's buffers
-  NCCLCHECK(ncclVramshareInt8Free(comm));     // VRAMShare fork: the compressed all-reduce's buffers
+  // VRAMShare fork: the compressed all-reduce's buffers, then the one-shots' (whose free destroys the order event that
+  // the waits before each free use)
+  NCCLCHECK(ncclVramshareInt8Free(comm));
+  NCCLCHECK(ncclVramshareOneShotFree(comm));
 
   if (comm->symmetricSupport) {
     NCCLCHECK(ncclSymkFinalize(comm));
@@ -3923,6 +3925,9 @@ static ncclResult_t commRevokeAsync(struct ncclAsyncJob* job_) {
   CUDACHECKGOTO(cudaSetDevice(comm->cudaDev), res, exit);
   NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->hostStream), res, exit);
   NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), res, exit);
+  // VRAMShare fork: the fork's kernels run on the callers' streams, not the device stream: they too, before the flag
+  // goes back to 0 (it is only checked every so many spins, so a kernel may miss a short raise)
+  NCCLCHECKGOTO(ncclVramshareWaitOwn(comm, 0), res, exit);
   NCCLCHECKGOTO(ncclCommPollEventCallbacks(comm, /*waitSome=*/true), res, exit);
   NCCLCHECKGOTO(ncclCommPollCallbacks(comm, /*waitSome=*/false), res, exit);
   {
@@ -3967,6 +3972,13 @@ ncclResult_t ncclCommRevoke(ncclComm_t comm, int revokeFlags) {
   INFO(NCCL_DESTROY, "comm %p rank %d nRanks %d cudaDev %d busId %lx commId 0x%" PRIx64 " - Revoke START", comm,
        comm->rank, comm->nRanks, comm->cudaDev, comm->busId, comm->commHash);
 
+  if (comm->vramshareSmall && !comm->vramshareSmall->revokedFlag) {
+    // VRAMShare fork: the companion is revoked too, or destroying it after the revoke would wait in NCCL's intra-node
+    // barrier for the rank that is gone. The parent's flag first: the companion's revoke waits for its kernels, which may
+    // be queued behind one of the parent's on the same stream.
+    (void)setCommAbortFlags(comm, 1);
+    NCCLCHECK(ncclCommRevoke(comm->vramshareSmall, revokeFlags));
+  }
   NCCLCHECK(ncclGroupStartInternal());
   (void)setCommAbortFlags(comm, 1);
   comm->revokedFlag = 1;
@@ -4018,6 +4030,9 @@ ncclResult_t ncclCommAbort(ncclComm_t comm) {
     return ncclSuccess;
   }
   if (comm->vramshareSmall) {  // VRAMShare fork
+    // This communicator's kernels first: the companion's free waits for kernels on the callers' streams, and one of
+    // this communicator's, waiting for a rank that is gone, would only leave once its own abort flag is up.
+    (void)setCommAbortFlags(comm, 1);
     ncclComm_t small = comm->vramshareSmall;
     comm->vramshareSmall = NULL;
     (void)ncclCommAbort(small);
@@ -4212,8 +4227,18 @@ ncclResult_t ncclCommShrink(ncclComm_t comm, int* excludeRanksList, int excludeR
   // Handle error mode by setting abort flags and waiting for kernels to complete and unset the flags
   // to avoid bootstrap issues
   if (shrinkFlags & NCCL_SHRINK_ABORT) {
+    // VRAMShare fork: the fork's kernels run on the callers' streams, not the device stream, and the companion's wait
+    // for the same ranks: both see the flag before it goes back to 0
+    ncclComm_t small = comm->vramshareSmall;
     NCCLCHECKGOTO(setCommAbortFlags(comm, 1), res, exit);
+    if (small) NCCLCHECKGOTO(setCommAbortFlags(small, 1), res, exit);
     NCCLCHECKGOTO(ncclStrongStreamSynchronize(&comm->sharedRes->deviceStream), res, exit);
+    NCCLCHECKGOTO(ncclVramshareWaitOwn(comm, 0), res, exit);
+    if (small) {
+      NCCLCHECKGOTO(ncclStrongStreamSynchronize(&small->sharedRes->deviceStream), res, exit);
+      NCCLCHECKGOTO(ncclVramshareWaitOwn(small, 0), res, exit);
+      NCCLCHECKGOTO(setCommAbortFlags(small, 0), res, exit);
+    }
     NCCLCHECKGOTO(setCommAbortFlags(comm, 0), res, exit);
   }
   NCCLCHECKGOTO(ncclCommInitChildComm(comm, newcomm, /*isShrink=*/true, shrinkFlags, /*color=*/0, /*key=*/comm->rank,

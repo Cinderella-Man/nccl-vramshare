@@ -351,7 +351,7 @@ __global__ void __launch_bounds__(512) vsOneShotLL128N2(const char* in, char* ou
         wc[q] = y;
       }
     }
-    if (ok) {
+    if (ok && !ab) {  // aborted while waiting: no sum of stale lines sent on as ready (a late rank would take it)
       const uint64_t sa = vsSumWords<TY>(wa, nr), sc = j < 7 ? vsSumWords<TY>(wc, nr) : e;
       if (i0 < nw) vsStw<AL>(out, i0, sa);
       if (j < 7 && i0 + 1 < nw) vsStw<AL>(out, i0 + 1, sc);
